@@ -1,0 +1,429 @@
+import { atom, read, update } from 'claude-code'
+import type { Register } from 'claude-code'
+
+import type { RemoteInfo } from '../types'
+
+// The plugin half of Claude Remote: it keeps one LAN bridge process alive on
+// this computer, tells it which sessions are live, executes prompts and stops
+// the phone sends, and shows the pairing details in a pane. The bridge owns the
+// phone-facing protocol, pairing tokens and transcript reading (server/bridge.js).
+
+const CONTROL = 'http://127.0.0.1:43118'
+const PANE = 'claude-remote'
+const info = atom({ plugin: 'lan-remote', key: 'info' } as const, {
+  phase: 'starting',
+  address: '',
+  port: 43117,
+  code: '',
+  uri: '',
+  qr: '',
+  devices: [],
+  live: 0,
+  discovery: true,
+} as RemoteInfo, { shape: 'info-1' })
+
+type Engine = any
+
+type Active = {
+  sessionId: string
+  cwd: string
+  model: string
+  registered: boolean
+  stopped: boolean
+  turnId: string
+  timers: { cancel?: () => void }[]
+  lastHealth: string
+  post: (path: string, body?: unknown) => Promise<any>
+  registerLive: () => Promise<void>
+}
+
+let active: Active | undefined
+
+async function request($: Engine, path: string, body?: unknown): Promise<any> {
+  const res = await $.http.fetch(`${CONTROL}${path}`, body === undefined
+    ? undefined
+    : {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+  const text = res.text || ''
+  if (!res.ok) throw new Error(text || `HTTP ${res.status}`)
+  return text ? JSON.parse(text) : {}
+}
+
+async function health($: Engine): Promise<any | null> {
+  try {
+    const value = await request($, '/health')
+    return value?.service === 'claude-remote' ? value : null
+  } catch {
+    return null
+  }
+}
+
+async function bridgeConfig($: Engine): Promise<{ nodePath: string; bridgePath: string }> {
+  let nodePath = 'node'
+  let bridgePath = `${$.plugin.root}/server/bridge.js`
+  const home = await $.env.get('USERPROFILE')
+  if (home) {
+    try {
+      const raw = await $.fs.read(`${home}\\.claude-remote\\config.json`)
+      const parsed = JSON.parse(raw)
+      if (typeof parsed.nodePath === 'string' && parsed.nodePath) nodePath = parsed.nodePath
+      if (typeof parsed.bridgePath === 'string' && parsed.bridgePath) bridgePath = parsed.bridgePath
+    } catch {
+      // First run: the defaults start the bridge that ships with this plugin.
+    }
+  }
+  return { nodePath, bridgePath }
+}
+
+async function ensureBridge($: Engine): Promise<any | null> {
+  const current = await health($)
+  if (current) return current
+  const { nodePath, bridgePath } = await bridgeConfig($)
+  try {
+    await $.process.run([nodePath, bridgePath, '--detach'], { timeoutMs: 20000 })
+  } catch {
+    // A bridge that raced us into the port is fine: health() below decides.
+  }
+  for (let i = 0; i < 20; i++) {
+    await $.clock.sleep(400)
+    const started = await health($)
+    if (started) return started
+  }
+  return null
+}
+
+function applyHealth(value: any): RemoteInfo {
+  return {
+    phase: 'ready',
+    address: value?.host?.addresses?.[0]?.address || '127.0.0.1',
+    port: value?.host?.port || 43117,
+    code: value?.pairCode || '',
+    uri: value?.pairUri || '',
+    qr: value?.qrAscii || '',
+    devices: Array.isArray(value?.devices) ? value.devices : [],
+    live: Array.isArray(value?.live) ? value.live.length : 0,
+    discovery: value?.discovery !== false,
+  }
+}
+
+const failedInfo = (message: string): RemoteInfo => ({
+  phase: 'error',
+  error: message,
+  address: '',
+  port: 43117,
+  code: '',
+  uri: '',
+  qr: '',
+  devices: [],
+  live: 0,
+  discovery: true,
+})
+
+async function pushInfo($: Engine, value: any) {
+  if (!active) return
+  const nextInfo = applyHealth(value)
+  const serialised = JSON.stringify(nextInfo)
+  if (serialised === active.lastHealth) return
+  active.lastHealth = serialised
+  await update($, info, () => nextInfo)
+  $.ui.invalidate('ui.render')
+}
+
+/// Submits a phone prompt as the person's own words. A submit made while a
+/// turn runs is queued by the engine and may stay unresolved until that turn
+/// ends; the command loop must not wait on it past a timeout.
+async function submitPrompt($: Engine, text: string): Promise<void> {
+  const submitted = Promise.resolve($.prompt.submit({ text, asUser: true }))
+  submitted.catch(() => {})
+  const timeout = new Promise<void>(resolve => setTimeout(resolve, 15000))
+  await Promise.race([submitted, timeout])
+}
+
+/// 插话: the words go into the running turn instead of waiting behind it. The
+/// engine's own `session.send` is the direct path; when this build does not
+/// expose it (or it declines the delivery) the submit still lands the text,
+/// which is what the person asked for, so the phone is told what happened
+/// rather than shown a failure it cannot act on.
+async function steerPrompt($: Engine, sessionId: string, text: string): Promise<void> {
+  const send = ($.session as any)?.send
+  if (typeof send === 'function') {
+    try {
+      // `to` is the session id itself (the engine validates a non-empty string).
+      const sent = await send.call($.session, { to: sessionId, text })
+      if (sent?.isDelivered !== false) return
+      if (sent?.reason) throw new Error(String(sent.reason))
+    } catch (error) {
+      // A build whose delivery loop refused the words: the submit below still
+      // lands them, which is what the person asked for.
+      if (error instanceof Error && /isDelivered false/.test(error.message)) throw error
+    }
+  }
+  await submitPrompt($, text)
+}
+
+async function markError($: Engine, message: string) {
+  if (!active) return
+  const failed = failedInfo(message)
+  const serialised = JSON.stringify(failed)
+  if (serialised === active.lastHealth) return
+  active.lastHealth = serialised
+  await update($, info, () => failed)
+  $.ui.invalidate('ui.render')
+}
+
+export const register: Register = (on, options) => {
+  void options
+
+  on('session.start', async ($, e, next) => {
+    const started = await next(e)
+    if (e.agent_id) return started
+
+    const sessionId = e.session_id || (await $.session.id())
+    const cwd = e.cwd || (await $.session.cwd())
+    let model = e.model || ''
+    if (!model) {
+      try {
+        model = await $.session.model()
+      } catch {}
+    }
+    const transcriptPath = e.transcript_path || ''
+
+    const state: Active = {
+      sessionId,
+      cwd,
+      model,
+      registered: false,
+      stopped: false,
+      turnId: '',
+      timers: [],
+      lastHealth: '',
+      post: async (path, body) => {
+        try {
+          return await request($, path, body)
+        } catch {
+          return null
+        }
+      },
+      registerLive: async () => {
+        const result = await state.post('/live/register', {
+          sessionId,
+          cwd,
+          model,
+          transcriptPath,
+          title: e.session_title || '',
+        })
+        if (result) state.registered = true
+      },
+    }
+    active = state
+
+    try {
+      await $.command.register({
+        name: 'claude-remote',
+        description: '查看 Claude Remote 的配对二维码与已连接设备',
+      })
+    } catch {}
+
+    void (async () => {
+      const started = await ensureBridge($)
+      if (!started) {
+        await markError($, '局域网桥接服务启动失败：请确认已安装 Node.js')
+        return
+      }
+      await pushInfo($, started)
+      await state.registerLive()
+      try {
+        const view = applyHealth(started)
+        $.ui.status(`Claude Remote · ${view.address}:${view.port}`)
+      } catch {}
+
+      // Show the pairing pane once on first install so the code is easy to find.
+      try {
+        if (!(await $.store.get('paneShown'))) {
+          await $.ui.open({ id: PANE, title: 'Claude Remote' })
+          await $.store.set('paneShown', true)
+        }
+      } catch {}
+    })()
+
+    state.timers.push($.clock.every(3000, async () => {
+      if (state.stopped) return
+      const value = await health($)
+      if (!value) {
+        if (!state.registered) {
+          const started = await ensureBridge($)
+          if (started) {
+            await pushInfo($, started)
+            await state.registerLive()
+          }
+        }
+        return
+      }
+      await pushInfo($, value)
+      // A restarted bridge (or one that pruned us) has no live entry for this
+      // session even though signing up succeeded before: register again.
+      const liveIds = Array.isArray(value?.live) ? value.live : null
+      if (!state.registered || (liveIds && !liveIds.includes(sessionId))) {
+        await state.registerLive()
+      }
+    }))
+
+    state.timers.push($.clock.every(5000, async () => {
+      if (state.stopped || !state.registered) return
+      const result = await state.post('/live/event', { type: 'heartbeat', sessionId, cwd, model })
+      // The bridge went away and came back: register again on the health tick.
+      if (!result) state.registered = false
+    }))
+
+    state.timers.push($.clock.every(900, async () => {
+      if (state.stopped || !state.registered) return
+      const result = await state.post(`/live/commands?sessionId=${encodeURIComponent(sessionId)}`)
+      if (!result) {
+        state.registered = false
+        return
+      }
+      const list = Array.isArray(result?.commands) ? result.commands : []
+      for (const command of list) {
+        let ok = true
+        let error = ''
+        try {
+          if (command.type === 'prompt' && typeof command.text === 'string') {
+            await submitPrompt($, command.text)
+          } else if (command.type === 'steer' && typeof command.text === 'string') {
+            // 插话: delivered into the running turn instead of waiting for it.
+            await steerPrompt($, sessionId, command.text)
+          } else if (command.type === 'abort') {
+            if (!state.turnId) throw new Error('没有正在运行的回合')
+            await $.turn.abort({ turnId: state.turnId })
+          } else {
+            throw new Error(`未知指令 ${command.type}`)
+          }
+        } catch (err) {
+          ok = false
+          error = err instanceof Error ? err.message : String(err)
+        }
+        await state.post('/live/result', { sessionId, commandId: command.id, ok, error })
+      }
+    }))
+
+    return started
+  })
+
+  on('turn.start', ($, e, next) => {
+    if (active && e.agentId === undefined) {
+      active.turnId = e.turnId
+      void active.post('/live/event', {
+        type: 'turn.start',
+        sessionId: active.sessionId,
+        turnId: e.turnId,
+        cwd: active.cwd,
+      })
+    }
+    return next(e)
+  })
+
+  on('turn.complete', ($, e, next) => {
+    if (active && e.agentId === undefined) {
+      active.turnId = ''
+      void active.post('/live/event', {
+        type: 'turn.complete',
+        sessionId: active.sessionId,
+        cwd: active.cwd,
+      })
+    }
+    return next(e)
+  })
+
+  on('tool.call', async ($, e, next) => {
+    const state = active
+    const inTurn = Boolean(state?.turnId)
+    if (state && inTurn) {
+      void state.post('/live/event', {
+        type: 'tool.start',
+        sessionId: state.sessionId,
+        cwd: state.cwd,
+        tool: e.tool,
+        toolUseId: e.tool_use_id,
+      })
+    }
+    try {
+      return await next(e)
+    } finally {
+      if (state && inTurn) {
+        void state.post('/live/event', {
+          type: 'tool.end',
+          sessionId: state.sessionId,
+          cwd: state.cwd,
+          tool: e.tool,
+          toolUseId: e.tool_use_id,
+        })
+      }
+    }
+  })
+
+  on('session.end', ($, e, next) => {
+    const state = active
+    if (state && !state.stopped) {
+      state.stopped = true
+      for (const timer of state.timers) timer?.cancel?.()
+      void state.post('/live/event', { type: 'session.end', sessionId: state.sessionId })
+      try {
+        $.ui.status(undefined)
+      } catch {}
+    }
+    return next(e)
+  })
+
+  on('command.run', { command: 'claude-remote' }, async $ => {
+    await $.ui.open({ id: PANE, title: 'Claude Remote' })
+    const value = await health($)
+    if (value && active) {
+      active.lastHealth = ''
+      await pushInfo($, value)
+    }
+    const view = value ? applyHealth(value) : await read($, info)
+    return {
+      text: view.phase === 'ready'
+        ? `Claude Remote 已开启：${view.address}:${view.port}，配对码 ${view.code}`
+        : `Claude Remote 尚未就绪${view.error ? `：${view.error}` : ''}`,
+    }
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const { Box, Text } = $.ui.resolve(e)
+    const view = await read($, info)
+    if (view.phase === 'starting') {
+      return (
+        <Box flexDirection="column">
+          <Text weight="semibold">Claude Remote</Text>
+          <Text dimColor>正在启动局域网桥接服务…</Text>
+        </Box>
+      )
+    }
+    if (view.phase === 'error') {
+      return (
+        <Box flexDirection="column">
+          <Text weight="semibold">Claude Remote</Text>
+          <Text color="red">{view.error || '桥接服务不可用'}</Text>
+          <Text dimColor>安装 Node.js 后重新打开此面板。</Text>
+        </Box>
+      )
+    }
+    return (
+      <Box flexDirection="column">
+        <Text weight="semibold">Claude Remote · 局域网模式</Text>
+        <Text>电脑地址：{view.address}:{view.port}</Text>
+        <Text>配对码：<Text weight="bold">{view.code}</Text></Text>
+        <Text dimColor>在 Claude Go 的“远程主机 → Claude Remote”里扫码或输入配对码。</Text>
+        {view.qr ? <Text mono>{view.qr}</Text> : null}
+        <Text dimColor>已配对设备 {view.devices.length} 台 · 在线任务 {view.live} 个</Text>
+        {view.devices.slice(0, 5).map(device => (
+          <Text dimColor key={device.id}>· {device.name}</Text>
+        ))}
+      </Box>
+    )
+  })
+}

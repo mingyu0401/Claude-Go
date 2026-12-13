@@ -1,0 +1,11 @@
+{
+  "name": "claude-remote-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "description": "LAN bridge between Claude Desktop and the Claude Go Android app",
+  "main": "bridge.js",
+  "license": "AGPL-3.0-only",
+  "dependencies": {
+    "qrcode": "^1.5.4"
+  }
+}

@@ -1,0 +1,8 @@
+{
+  "name": "lan-remote",
+  "version": "0.1.0",
+  "description": "LAN-only remote access to Claude Desktop sessions from the Claude Go phone app",
+  "license": "AGPL-3.0-only",
+  "author": { "name": "明雨" },
+  "types": "./types/index.d.ts"
+}

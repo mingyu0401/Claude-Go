@@ -1,0 +1,1503 @@
+'use strict'
+
+// Claude Remote bridge: a LAN-only host that exposes Claude Desktop sessions to
+// the Claude Go phone app. The plugin half (hooks/register.tsx) registers live
+// sessions over a loopback HTTP control port and executes commands the phone
+// sends. Conversations themselves are read from Claude Code's transcript files,
+// so sessions that are no longer live still appear as history.
+
+const fs = require('fs')
+const http = require('http')
+const net = require('net')
+const os = require('os')
+const path = require('path')
+const crypto = require('crypto')
+const { spawn } = require('child_process')
+
+const VERSION = '0.1.0'
+// Overridable so a test instance can run beside the real one.
+const TCP_PORT = Number(process.env.CLAUDE_REMOTE_TCP_PORT) || 43117
+const CONTROL_PORT = Number(process.env.CLAUDE_REMOTE_CONTROL_PORT) || 43118
+const UDP_PORT = Number(process.env.CLAUDE_REMOTE_UDP_PORT) || 43119
+const HOME = os.homedir()
+const STATE_DIR = process.env.CLAUDE_REMOTE_STATE_DIR || path.join(HOME, '.claude-remote')
+const STATE_FILE = path.join(STATE_DIR, 'state.json')
+const UPLOADS_DIR = path.join(STATE_DIR, 'uploads')
+const PROJECTS_DIR = path.join(HOME, '.claude', 'projects')
+// One JSON line may carry an uploaded image or file as base64 (a phone photo
+// re-encoded at 2560px is a few MB).
+const MAX_LINE_BYTES = 64 * 1024 * 1024
+const MAX_UPLOAD_BYTES = 24 * 1024 * 1024
+const LIVE_TIMEOUT_MS = 20000
+const PAIR_WINDOW_MS = 5 * 60 * 1000
+const PAIR_MAX_TRIES = 8
+
+if (process.argv.includes('--detach')) {
+  const { spawn } = require('child_process')
+  spawn(process.execPath, [__filename], {
+    detached: true,
+    stdio: 'ignore',
+    windowsHide: true,
+  }).unref()
+  process.exit(0)
+}
+
+fs.mkdirSync(STATE_DIR, { recursive: true })
+
+function readState() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'))
+    if (raw && typeof raw === 'object') return raw
+  } catch {}
+  return {}
+}
+
+const state = readState()
+state.hostId = state.hostId || crypto.randomBytes(8).toString('hex')
+state.hostName = state.hostName || os.hostname()
+state.devices = Array.isArray(state.devices) ? state.devices : []
+state.discovery = state.discovery !== false
+// The phone's own filing of the computer's tasks: Claude Code keeps no archive
+// or pin of its own, so these live here, keyed by session id.
+state.archived = Array.isArray(state.archived) ? state.archived : []
+state.pinned = Array.isArray(state.pinned) ? state.pinned : []
+state.titles = state.titles && typeof state.titles === 'object' ? state.titles : {}
+state.sessionSettings = state.sessionSettings && typeof state.sessionSettings === 'object' ? state.sessionSettings : {}
+
+function saveState() {
+  try {
+    fs.writeFileSync(STATE_FILE, JSON.stringify(state, null, 2))
+  } catch (err) {
+    console.error('state save failed:', err.message)
+  }
+}
+
+saveState()
+
+let pairCode = randomCode()
+const pairTries = new Map() // ip -> {count, since}
+
+function randomCode() {
+  return String(crypto.randomInt(0, 1000000)).padStart(6, '0')
+}
+
+const hashToken = token => crypto.createHash('sha256').update(token).digest('hex')
+
+function lanAddresses() {
+  const out = []
+  for (const [name, list] of Object.entries(os.networkInterfaces())) {
+    for (const item of list || []) {
+      if (item.family === 'IPv4' && !item.internal && /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(item.address)) {
+        const virtual = /vmware|vethernet|hyper-v|virtualbox|loopback|wsl/i.test(name)
+        const hotspot = /本地连接|local area connection/i.test(name)
+        const lan = /^192\.168\./.test(item.address) && !/^192\.168\.(119|225|192)\./.test(item.address)
+        out.push({ name, address: item.address, score: (hotspot ? 4 : 0) + (virtual ? 0 : 2) + (lan ? 1 : 0) })
+      }
+    }
+  }
+  out.sort((a, b) => b.score - a.score)
+  return out.map(({ name, address }) => ({ name, address }))
+}
+
+function primaryAddress() {
+  return lanAddresses()[0]?.address || '127.0.0.1'
+}
+
+function pairUri(code) {
+  const addresses = lanAddresses().map(item => item.address)
+  const host = addresses[0] || '127.0.0.1'
+  const rest = addresses.slice(1).join(',')
+  const extra = rest ? `&addresses=${encodeURIComponent(rest)}` : ''
+  return `clauderemote://pair?host=${encodeURIComponent(host)}&port=${TCP_PORT}&code=${encodeURIComponent(code)}&name=${encodeURIComponent(state.hostName)}${extra}`
+}
+
+// ---------------------------------------------------------------- transcripts
+
+const sessions = new Map() // id -> session record
+let sessionsDirty = true
+
+function emptySession(id, file) {
+  return {
+    id,
+    file,
+    offset: 0,
+    carry: '',
+    cwd: '',
+    project: '',
+    title: '',
+    model: '',
+    version: '',
+    gitBranch: '',
+    createdAt: 0,
+    updatedAt: 0,
+    messages: [],
+    updatedSeqs: new Set(),
+    lastUserText: '',
+    metaParsedAt: 0,
+  }
+}
+
+function textOfContent(content) {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  const parts = []
+  for (const block of content) {
+    if (!block || typeof block !== 'object') continue
+    if (block.type === 'text' && typeof block.text === 'string') parts.push(block.text)
+  }
+  return parts.join('\n')
+}
+
+function cleanUserText(text) {
+  if (!text) return ''
+  let out = text
+  // Injected context arrives inside XML-ish tags; keep only what the person typed.
+  out = out.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '')
+  out = out.replace(/<command-name>[\s\S]*?<\/command-name>/g, '')
+  out = out.replace(/<command-message>[\s\S]*?<\/command-message>/g, '')
+  out = out.replace(/<command-args>([\s\S]*?)<\/command-args>/g, '$1')
+  out = out.replace(/<local-command-stdout>[\s\S]*?<\/local-command-stdout>/g, '')
+  out = out.replace(/\[Request interrupted[^\]]*\]/g, '')
+  return out.trim()
+}
+
+function summariseInput(input) {
+  if (input == null) return ''
+  try {
+    const text = JSON.stringify(input)
+    return text.length > 1200 ? `${text.slice(0, 1200)}…` : text
+  } catch {
+    return ''
+  }
+}
+
+function pushMessage(session, message) {
+  message.seq = session.messages.length + 1
+  session.messages.push(message)
+  return message
+}
+
+/// Lines the prompt uses to hand Claude the files the phone uploaded
+/// (`[附件：C:\...\x.png]`). The phone shows the picture itself, so they are not
+/// part of the bubble's words.
+const ATTACHMENT_NOTE = /^\[附件：(.*)\]$/
+
+/// A user message's text without the lines that only hand files to Claude,
+/// plus the pictures those lines name: an image path becomes a picture the
+/// phone can draw.
+function splitAttachments(text) {
+  const kept = []
+  const images = []
+  for (const line of String(text || '').split('\n')) {
+    const trimmed = line.trim()
+    const note = ATTACHMENT_NOTE.exec(trimmed)
+    const mention = trimmed.startsWith('@') ? trimmed.slice(1).trim() : ''
+    const filePath = note ? note[1].trim() : mention
+    const mediaType = filePath ? MEDIA_TYPES[path.extname(filePath).toLowerCase()] : ''
+    if (mediaType && (note || /^[A-Za-z]:[\\/]|^\//.test(mention))) {
+      images.push({ media: filePath, mediaType })
+      continue
+    }
+    if (note) continue
+    kept.push(line)
+  }
+  return { text: kept.join('\n').trim(), images }
+}
+
+/// An image block in a transcript, as the phone can draw it: the bridge saves
+/// the bytes next to the task's uploads and answers `media` (a path the media
+/// endpoint serves). A URL block keeps its URL.
+function imageFromBlock(sessionId, block) {
+  const source = block?.source
+  if (!source || typeof source !== 'object') return null
+  if (source.type === 'base64' && typeof source.data === 'string' && source.data) {
+    const mediaType = String(source.media_type || 'image/png')
+    const ext = mediaType === 'image/jpeg' ? '.jpg' : mediaType === 'image/webp' ? '.webp' : mediaType === 'image/gif' ? '.gif' : '.png'
+    const dir = path.join(UPLOADS_DIR, String(sessionId).replace(/[^\w-]/g, ''))
+    fs.mkdirSync(dir, { recursive: true })
+    const data = Buffer.from(source.data, 'base64')
+    // Named by content: the same picture read again (every restart re-reads
+    // the transcripts) reuses its file instead of writing another copy.
+    const digest = crypto.createHash('sha256').update(data).digest('hex').slice(0, 24)
+    const target = path.join(dir, `t-${digest}${ext}`)
+    try {
+      if (!fs.existsSync(target)) fs.writeFileSync(target, data)
+      return { media: target, mediaType }
+    } catch {
+      return null
+    }
+  }
+  if (typeof source.url === 'string' && source.url) return { media: '', url: source.url, mediaType: String(source.media_type || 'image/png') }
+  return null
+}
+
+function ingestLine(session, line) {
+  let row
+  try {
+    row = JSON.parse(line)
+  } catch {
+    return
+  }
+  if (!row || typeof row !== 'object') return
+  const at = row.timestamp ? Date.parse(row.timestamp) || Date.now() : Date.now()
+  if (row.cwd && !session.cwd) session.cwd = row.cwd
+  if (row.version && !session.version) session.version = row.version
+  if (row.gitBranch && !session.gitBranch) session.gitBranch = row.gitBranch
+  if (row.type === 'summary' && row.summary) {
+    session.title = String(row.summary)
+    return
+  }
+  // Machine-written companions (a picture's size note, injected context) are
+  // not the person's words: the phone would show them as a bubble of their own.
+  if (row.isMeta === true) return
+  if (row.type === 'user') {
+    const content = row.message?.content
+    let text = ''
+    let hasToolResult = false
+    const images = []
+    if (typeof content === 'string') {
+      text = cleanUserText(content)
+    } else if (Array.isArray(content)) {
+      for (const block of content) {
+        if (!block || typeof block !== 'object') continue
+        if (block.type === 'tool_result') {
+          hasToolResult = true
+          const id = block.tool_use_id
+          const raw = textOfContent(block.content) || (typeof block.content === 'string' ? block.content : '')
+          const resultText = raw.length > 4000 ? `${raw.slice(0, 4000)}…` : raw
+          const resultImages = []
+          if (Array.isArray(block.content)) {
+            for (const inner of block.content) {
+              if (inner?.type === 'image') {
+                const image = imageFromBlock(session.id, inner)
+                if (image) resultImages.push(image)
+              }
+            }
+          }
+          for (let i = session.messages.length - 1; i >= 0; i--) {
+            const msg = session.messages[i]
+            if (msg.role === 'tool' && msg.toolUseId === id) {
+              // A result with no text (an image, an empty command) still means
+              // the call finished; say so instead of leaving it "running".
+              msg.result = resultText || (resultImages.length ? '（图片）' : '（无文本输出）')
+              if (resultImages.length) msg.images = resultImages
+              msg.isError = block.is_error === true
+              // The phone already holds this message: say it changed.
+              ;(session.updatedSeqs ||= new Set()).add(msg.seq)
+              break
+            }
+          }
+        } else if (block.type === 'text') {
+          text += (text ? '\n' : '') + block.text
+        } else if (block.type === 'image') {
+          const image = imageFromBlock(session.id, block)
+          if (image) images.push(image)
+        }
+      }
+      text = cleanUserText(text)
+    }
+    if (text || images.length) {
+      // The files a phone message named are its pictures too, so both ends
+      // show the image instead of a line of paths.
+      const split = splitAttachments(text)
+      for (const image of split.images) {
+        if (!images.some(existing => existing.media === image.media)) images.push(image)
+      }
+      const shown = split.text
+      if (!session.title && shown) session.title = shown.slice(0, 90)
+      if (shown) session.lastUserText = shown
+      pushMessage(session, { role: 'user', text: shown, at, images })
+    } else if (hasToolResult) {
+      // Result attached to its tool message above.
+    }
+    return
+  }
+  if (row.type === 'assistant') {
+    const content = row.message?.content
+    if (row.message?.model) session.model = row.message.model
+    const usage = row.message?.usage
+    const counted = usage
+      ? {
+          input: Number(usage.input_tokens) || 0,
+          cacheRead: Number(usage.cache_read_input_tokens) || 0,
+          cacheWrite: Number(usage.cache_creation_input_tokens) || 0,
+        }
+      : null
+    if (!Array.isArray(content)) return
+    for (const block of content) {
+      if (!block || typeof block !== 'object') continue
+      if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+        pushMessage(session, { role: 'assistant', text: block.text, at, model: row.message?.model || '', usage: counted })
+      } else if (block.type === 'tool_use') {
+        pushMessage(session, {
+          role: 'tool',
+          tool: block.name || 'tool',
+          toolUseId: block.id,
+          input: summariseInput(block.input),
+          at,
+        })
+      }
+    }
+    return
+  }
+  if (row.type === 'system' && row.subtype === 'compact_boundary') {
+    pushMessage(session, { role: 'system', text: '会话已压缩', at })
+  }
+}
+
+function readNewLines(session) {
+  let stat
+  try {
+    stat = fs.statSync(session.file)
+  } catch {
+    return false
+  }
+  if (stat.size === session.offset) {
+    session.updatedAt = stat.mtimeMs
+    return false
+  }
+  if (stat.size < session.offset) {
+    session.offset = 0
+    session.carry = ''
+    session.messages = []
+    session.updatedSeqs.clear()
+  }
+  const length = stat.size - session.offset
+  const buffer = Buffer.alloc(length)
+  let fd
+  try {
+    fd = fs.openSync(session.file, 'r')
+    fs.readSync(fd, buffer, 0, length, session.offset)
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd)
+  }
+  session.offset = stat.size
+  session.updatedAt = stat.mtimeMs
+  const text = session.carry + buffer.toString('utf8')
+  const lines = text.split('\n')
+  session.carry = lines.pop() || ''
+  const before = session.messages.length
+  for (const line of lines) {
+    if (line.trim()) ingestLine(session, line)
+  }
+  return session.messages.length !== before
+}
+
+function loadSession(file) {
+  const id = path.basename(file, '.jsonl')
+  let session = sessions.get(id)
+  if (!session) {
+    session = emptySession(id, file)
+    sessions.set(id, session)
+  }
+  session.file = file
+  readNewLines(session)
+  if (!session.project && session.cwd) {
+    session.project = path.basename(session.cwd) || session.cwd
+  }
+  if (!session.title && session.lastUserText) session.title = session.lastUserText.slice(0, 90)
+  return session
+}
+
+function discoverSessionFiles() {
+  const files = []
+  let projects = []
+  try {
+    projects = fs.readdirSync(PROJECTS_DIR, { withFileTypes: true })
+  } catch {
+    return files
+  }
+  for (const project of projects) {
+    if (!project.isDirectory()) continue
+    const dir = path.join(PROJECTS_DIR, project.name)
+    let entries = []
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (entry.isFile() && entry.name.endsWith('.jsonl')) {
+        files.push(path.join(dir, entry.name))
+      }
+    }
+  }
+  return files
+}
+
+function refreshSessions() {
+  for (const file of discoverSessionFiles()) {
+    loadSession(file)
+  }
+  sessionsDirty = true
+}
+
+function sessionSummary(session) {
+  const live = liveSessions.get(session.id)
+  const last = session.messages[session.messages.length - 1]
+  let preview = ''
+  if (last) {
+    preview = (last.text || last.input || '').replace(/\s+/g, ' ').slice(0, 140)
+    if (last.role === 'tool') preview = `${last.tool} ${preview}`.trim()
+  }
+  const status = live ? live.status : 'offline'
+  const usage = contextUsage(session.id)
+  return {
+    id: session.id,
+    title: state.titles[session.id] || live?.title || session.title || session.project || session.id,
+    project: session.project || '',
+    cwd: session.cwd || live?.cwd || '',
+    model: sessionExtras(session.id).model || session.model || live?.model || '',
+    version: session.version || '',
+    gitBranch: session.gitBranch || '',
+    status,
+    live: Boolean(live),
+    waking: waking.has(session.id),
+    currentTool: live?.currentTool || '',
+    updatedAt: Math.round(Math.max(session.updatedAt || 0, live?.lastSeen || 0)),
+    createdAt: session.createdAt || 0,
+    messageCount: session.messages.length,
+    preview,
+    lastRole: last?.role || '',
+    turnId: live?.turnId || '',
+    archived: state.archived.includes(session.id),
+    pinned: state.pinned.includes(session.id),
+    permission: sessionExtras(session.id).permission || 'default',
+    contextTokens: usage.tokens,
+    contextWindow: usage.window,
+  }
+}
+
+/// Per-session settings the phone picked (a model, a permission mode). They
+/// survive restarts because waking a task uses them.
+function sessionExtras(id) {
+  const map = state.sessionSettings && typeof state.sessionSettings === 'object' ? state.sessionSettings : {}
+  return map[id] || {}
+}
+
+function setSessionExtra(id, patch) {
+  const map = state.sessionSettings && typeof state.sessionSettings === 'object' ? { ...state.sessionSettings } : {}
+  map[id] = { ...(map[id] || {}), ...patch }
+  state.sessionSettings = map
+  saveState()
+}
+
+/// What the model has in context: the last assistant turn's prompt tokens over
+/// the window Claude Code compacts at.
+function contextUsage(id) {
+  const session = sessions.get(id)
+  const window = contextWindow()
+  if (!session || !session.messages.length) return { tokens: 0, window }
+  for (let i = session.messages.length - 1; i >= 0; i--) {
+    const usage = session.messages[i].usage
+    if (usage) return { tokens: usage.input + usage.cacheRead + usage.cacheWrite, window }
+  }
+  return { tokens: 0, window }
+}
+
+let cachedWindow = 0
+function contextWindow() {
+  if (cachedWindow) return cachedWindow
+  let value = 0
+  try {
+    const settings = JSON.parse(fs.readFileSync(path.join(HOME, '.claude', 'settings.json'), 'utf8'))
+    value = Number(settings?.env?.CLAUDE_CODE_MAX_CONTEXT_TOKENS) || 0
+    if (!value && settings?.modelSettings && typeof settings.modelSettings === 'object') {
+      for (const entry of Object.values(settings.modelSettings)) {
+        const size = Number(entry?.autoCompactWindow) || 0
+        if (size > value) value = size
+      }
+    }
+  } catch {}
+  cachedWindow = value || 200000
+  return cachedWindow
+}
+
+/// The models a task can run with: what this computer's gateway serves
+/// (`/v1/models` — a magpie proxy lists its routing groups and workbuddy tiers
+/// there), then any model the transcripts show that the gateway no longer
+/// names, so a task already on one can keep it.
+async function modelCatalog() {
+  const used = new Map()
+  for (const session of sessions.values()) {
+    for (let i = session.messages.length - 1; i >= 0; i--) {
+      const model = session.messages[i].model
+      if (!model) continue
+      used.set(model, (used.get(model) || 0) + 1)
+      break
+    }
+  }
+  const models = []
+  const seen = new Set()
+  for (const model of await gatewayModels()) {
+    models.push({ id: model.id, label: model.label, sessions: used.get(model.id) || 0 })
+    seen.add(model.id)
+  }
+  for (const [id, count] of used) {
+    if (seen.has(id)) continue
+    models.push({ id, label: '', sessions: count })
+    seen.add(id)
+  }
+  let preferred = ''
+  try {
+    const settings = JSON.parse(fs.readFileSync(path.join(HOME, '.claude', 'settings.json'), 'utf8'))
+    preferred = typeof settings?.model === 'string' ? settings.model : ''
+  } catch {}
+  if (preferred && !seen.has(preferred)) models.unshift({ id: preferred, label: '', sessions: 0 })
+  return { models, preferred, window: contextWindow() }
+}
+
+/// What the local gateway says it serves, read once and kept for a moment so a
+/// picker opening does not wait on it. A machine without one (a plain Claude
+/// install) simply has the transcripts' models.
+let gatewayCache = { at: 0, models: [] }
+let gatewayReading = null
+
+async function gatewayModels() {
+  if (gatewayCache.at && Date.now() - gatewayCache.at < 30000) return gatewayCache.models
+  const base = gatewayBaseUrl()
+  if (!base) return gatewayCache.models
+  // One read at a time: a second picker opening joins the read in flight.
+  if (gatewayReading) return gatewayReading
+  gatewayReading = readGatewayModels(base)
+  try {
+    return await gatewayReading
+  } finally {
+    gatewayReading = null
+  }
+}
+
+function readGatewayModels(base) {
+  return new Promise(resolve => {
+    const done = models => {
+      if (models) gatewayCache = { at: Date.now(), models }
+      resolve(models || gatewayCache.models)
+    }
+    const request = http.get(`${base.replace(/\/$/, '')}/v1/models`, { timeout: 4000 }, res => {
+      let body = ''
+      res.setEncoding('utf8')
+      res.on('data', chunk => {
+        body += chunk
+        if (body.length > 4 * 1024 * 1024) res.destroy()
+      })
+      res.on('end', () => {
+        const parsed = safeJson(body)
+        const models = []
+        for (const raw of Array.isArray(parsed?.data) ? parsed.data : []) {
+          if (typeof raw?.id !== 'string' || !raw.id) continue
+          // `magpie_label` carries the vendor's own wording ("ds4.1f 400K ·
+          // routing group"); `display_name` is its short form.
+          const label = String(raw.magpie_label || raw.display_name || '').trim()
+          models.push({ id: raw.id, label })
+        }
+        // A gateway with no models is still a real answer: it says so.
+        done(models.length ? models : null)
+      })
+    })
+    // A gateway that is not there is retried on the next call, never cached
+    // as "no models".
+    request.on('error', () => done(null))
+    request.on('timeout', () => {
+      request.destroy()
+      done(null)
+    })
+  })
+}
+
+function safeJson(text) {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return null
+  }
+}
+
+/// The gateway a task's model ids resolve through. Claude Desktop's own
+/// sessions reach the loopback proxy it starts; `~/.claude-remote/config.json`'s
+/// `gatewayUrl` names another.
+function gatewayBaseUrl() {
+  try {
+    const raw = fs.readFileSync(path.join(STATE_DIR, 'config.json'), 'utf8')
+    const parsed = JSON.parse(raw)
+    if (typeof parsed.gatewayUrl === 'string' && parsed.gatewayUrl) return parsed.gatewayUrl
+  } catch {}
+  return 'http://127.0.0.1:3425'
+}
+
+function listSessionSummaries() {
+  const out = []
+  for (const session of sessions.values()) {
+    if (session.messages.length === 0 && !liveSessions.has(session.id) && !waking.has(session.id)) continue
+    out.push(sessionSummary(session))
+  }
+  out.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt)
+  return out.slice(0, 200)
+}
+
+// ----------------------------------------------------------------- live state
+
+const liveSessions = new Map() // sessionId -> {status, currentTool, turnId, lastSeen, cwd, model, title}
+const commands = new Map() // sessionId -> [{id, type, text, at}]
+// Tasks the phone asked to wake: the computer's CLI is starting them again, so
+// the drawer shows them coming up rather than dead.
+const waking = new Set()
+// The plugin's answer to the last command it took, per session (diagnostics).
+const commandResults = new Map()
+let commandSeq = 0
+
+function touchLive(sessionId, patch) {
+  const previous = liveSessions.get(sessionId) || {
+    status: 'idle',
+    currentTool: '',
+    turnId: '',
+    cwd: '',
+    model: '',
+    title: '',
+  }
+  const next = { ...previous, ...patch, lastSeen: Date.now() }
+  liveSessions.set(sessionId, next)
+  const changed =
+    previous.status !== next.status ||
+    previous.currentTool !== next.currentTool ||
+    previous.turnId !== next.turnId ||
+    previous.title !== next.title ||
+    previous.model !== next.model ||
+    previous.cwd !== next.cwd
+  if (changed) {
+    sessionsDirty = true
+    broadcast({ event: 'session.status', data: { sessionId, ...next } })
+  }
+  return next
+}
+
+function pruneLive() {
+  const now = Date.now()
+  for (const [id, live] of liveSessions) {
+    if (now - live.lastSeen > LIVE_TIMEOUT_MS) {
+      liveSessions.delete(id)
+      sessionsDirty = true
+      broadcast({ event: 'session.status', data: { sessionId: id, status: 'offline', live: false } })
+    }
+  }
+}
+
+function enqueueCommand(sessionId, command) {
+  const list = commands.get(sessionId) || []
+  const id = `${Date.now().toString(36)}-${++commandSeq}`
+  list.push({ ...command, id, at: Date.now() })
+  commands.set(sessionId, list)
+  return id
+}
+
+function takeCommands(sessionId) {
+  if (!commands.has(sessionId)) return []
+  const list = commands.get(sessionId)
+  commands.delete(sessionId)
+  return list
+}
+
+function cancelCommand(sessionId, commandId) {
+  const list = commands.get(sessionId)
+  if (!list) return false
+  const index = list.findIndex(command => command.id === commandId)
+  if (index < 0) return false
+  list.splice(index, 1)
+  if (!list.length) commands.delete(sessionId)
+  return true
+}
+
+/// Saves one phone attachment under ~/.claude-remote/uploads and answers its
+/// path, which the prompt names so Claude can read it with its Read tool.
+function saveUpload(sessionId, file) {
+  const data = typeof file?.data === 'string' ? Buffer.from(file.data, 'base64') : Buffer.alloc(0)
+  if (!data.length || data.length > MAX_UPLOAD_BYTES) return ''
+  const name = String(file?.name || 'file')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_')
+    .slice(-80) || 'file'
+  const dir = path.join(UPLOADS_DIR, String(sessionId).replace(/[^\w-]/g, ''))
+  fs.mkdirSync(dir, { recursive: true })
+  const target = path.join(dir, `${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}-${name}`)
+  fs.writeFileSync(target, data)
+  return target
+}
+
+const MEDIA_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif' }
+
+/// Where a path the transcript refers to actually lives: an upload this bridge
+/// saved, a file under the session's workspace, or an absolute path on this
+/// computer. Null when it is none of those or has gone away.
+function resolveMediaPath(sessionId, raw) {
+  const value = String(raw || '').trim()
+  if (!value) return null
+  const candidates = []
+  if (path.isAbsolute(value)) candidates.push(value)
+  const uploads = path.join(UPLOADS_DIR, String(sessionId).replace(/[^\w-]/g, ''))
+  candidates.push(path.join(uploads, path.basename(value)))
+  const session = sessions.get(sessionId)
+  if (session?.cwd) candidates.push(path.resolve(session.cwd, value))
+  for (const candidate of candidates) {
+    try {
+      const stat = fs.statSync(candidate)
+      if (stat.isFile() && stat.size <= MAX_UPLOAD_BYTES) return candidate
+    } catch {}
+  }
+  return null
+}
+
+// ------------------------------------------------------------------- devices
+
+function devicesPublic() {
+  return state.devices.map(d => ({ id: d.id, name: d.name, pairedAt: d.pairedAt, lastSeen: d.lastSeen }))
+}
+
+function findDeviceByToken(token) {
+  if (!token || typeof token !== 'string') return null
+  const digest = hashToken(token)
+  return state.devices.find(d => d.hash === digest) || null
+}
+
+function pairDevice(code, deviceName, ip) {
+  const now = Date.now()
+  const entry = pairTries.get(ip) || { count: 0, since: now }
+  if (now - entry.since > PAIR_WINDOW_MS) {
+    entry.count = 0
+    entry.since = now
+  }
+  entry.count += 1
+  pairTries.set(ip, entry)
+  if (entry.count > PAIR_MAX_TRIES) return { error: 'too-many-attempts' }
+  if (!code || code !== pairCode) return { error: 'wrong-code' }
+  const token = crypto.randomBytes(24).toString('hex')
+  const device = {
+    id: crypto.randomBytes(6).toString('hex'),
+    name: (deviceName || '手机').toString().slice(0, 60),
+    hash: hashToken(token),
+    pairedAt: now,
+    lastSeen: now,
+  }
+  state.devices.push(device)
+  saveState()
+  return { token, device: { id: device.id, name: device.name } }
+}
+
+// --------------------------------------------------------------------- server
+
+const clients = new Set()
+
+function broadcast(message) {
+  const line = `${JSON.stringify(message)}\n`
+  for (const socket of clients) {
+    if (socket.writable) socket.write(line)
+  }
+}
+
+function send(socket, message) {
+  if (socket.writable) socket.write(`${JSON.stringify(message)}\n`)
+}
+
+function isPrivateIp(ip) {
+  if (!ip) return false
+  const clean = ip.replace(/^::ffff:/, '')
+  return (
+    clean === '127.0.0.1' ||
+    clean === '::1' ||
+    /^10\./.test(clean) ||
+    /^192\.168\./.test(clean) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(clean) ||
+    /^169\.254\./.test(clean)
+  )
+}
+
+function methods(socket, client) {
+  return {
+    hello(params) {
+      const device = findDeviceByToken(params?.token)
+      if (!device) return { error: 'unauthorized' }
+      device.lastSeen = Date.now()
+      saveState()
+      client.device = device
+      send(socket, { event: 'hello', data: { host: hostInfo(), device: { id: device.id, name: device.name } } })
+      return { host: hostInfo(), device: { id: device.id, name: device.name } }
+    },
+    pair(params) {
+      const result = pairDevice(params?.code, params?.deviceName, client.ip)
+      if (result.error) return { error: result.error }
+      client.device = { id: result.device.id, name: result.device.name }
+      send(socket, { event: 'paired', data: { host: hostInfo(), device: result.device } })
+      return { token: result.token, host: hostInfo(), device: result.device }
+    },
+    'sessions.list'() {
+      refreshSessionsIfStale()
+      return { sessions: listSessionSummaries(), now: Date.now() }
+    },
+    'session.get'(params) {
+      const id = String(params?.sessionId || '')
+      let session = sessions.get(id)
+      if (session) readNewLines(session)
+      if (!session) return { error: 'no-session' }
+      const all = session.messages
+      const from = Number(params?.from) || 0
+      const limit = Math.min(Math.max(Number(params?.limit) || 300, 20), 1000)
+      let slice
+      let truncated = false
+      if (from > 0) {
+        const start = all.findIndex(m => m.seq >= from)
+        slice = all.slice(start < 0 ? all.length : start, start < 0 ? all.length : start + limit)
+      } else {
+        slice = all.slice(-limit)
+        truncated = all.length > slice.length
+      }
+      return {
+        session: sessionSummary(session),
+        messages: slice,
+        nextSeq: all.length ? all[all.length - 1].seq : 0,
+        truncated,
+      }
+    },
+    'session.create'(params) {
+      const text = String(params?.text || '').trim()
+      if (!text) return { error: 'empty' }
+      const files = Array.isArray(params?.files) ? params.files : []
+      const cwd = String(params?.cwd || '')
+      const paths = files.map(file => saveUpload('new', file)).filter(Boolean)
+      const notes = paths.map(filePath => `[附件：${filePath}]`).join('\n')
+      const body = notes ? `${text}\n\n${notes}` : text
+      return createSession(body, cwd, String(params?.model || ''), String(params?.permission || ''))
+    },
+    'session.prompt'(params) {
+      const id = String(params?.sessionId || '')
+      const files = Array.isArray(params?.files) ? params.files : []
+      let text = String(params?.text || '').trim()
+      const paths = files.map(file => saveUpload(id, file)).filter(Boolean)
+      if (paths.length) {
+        // Each upload is named for Claude to read with its Read tool; the phone
+        // draws the picture itself (see splitAttachments), so the note never
+        // reaches the bubble as text.
+        const notes = paths.map(filePath => `[附件：${filePath}]`).join('\n')
+        text = text ? `${text}\n\n${notes}` : notes
+      }
+      if (!text) return { error: 'empty' }
+      const mode = ['now', 'steer', 'queue', 'interrupt'].includes(params?.mode) ? params.mode : 'now'
+      const live = liveSessions.get(id)
+      if (!live) {
+        // The task is not loaded on this computer: the phone's message starts
+        // it again in its own workspace, and the prompt is its first input.
+        const wakeError = wakeSession(id, text)
+        if (wakeError) return { error: wakeError }
+        return { queued: true, commandId: '', waking: true }
+      }
+      let commandId
+      if (mode === 'interrupt') {
+        enqueueCommand(id, { type: 'abort' })
+        commandId = enqueueCommand(id, { type: 'prompt', text, interrupt: true })
+      } else {
+        commandId = enqueueCommand(id, { type: mode === 'steer' ? 'steer' : 'prompt', text })
+      }
+      return { queued: true, commandId }
+    },
+    'session.cancel'(params) {
+      const id = String(params?.sessionId || '')
+      const commandId = String(params?.commandId || '')
+      return { cancelled: cancelCommand(id, commandId) }
+    },
+    'session.abort'(params) {
+      const id = String(params?.sessionId || '')
+      const live = liveSessions.get(id)
+      if (!live) return { error: 'not-live' }
+      const commandId = enqueueCommand(id, { type: 'abort' })
+      return { queued: true, commandId }
+    },
+    // ---- the phone's filing of this computer's tasks ----
+    'session.archive'(params) {
+      const id = String(params?.sessionId || '')
+      const wanted = params?.archived !== false
+      const set = new Set(state.archived)
+      if (wanted) set.add(id)
+      else set.delete(id)
+      state.archived = [...set]
+      saveState()
+      sessionsDirty = true
+      broadcast({ event: 'sessions.changed', data: { at: Date.now() } })
+      return { archived: wanted }
+    },
+    'session.pin'(params) {
+      const id = String(params?.sessionId || '')
+      const wanted = params?.pinned !== false
+      const set = new Set(state.pinned)
+      if (wanted) set.add(id)
+      else set.delete(id)
+      state.pinned = [...set]
+      saveState()
+      sessionsDirty = true
+      broadcast({ event: 'sessions.changed', data: { at: Date.now() } })
+      return { pinned: wanted }
+    },
+    'session.rename'(params) {
+      const id = String(params?.sessionId || '')
+      const title = String(params?.title || '').trim().slice(0, 120)
+      if (!id) return { error: 'no-session' }
+      if (title) state.titles[id] = title
+      else delete state.titles[id]
+      saveState()
+      sessionsDirty = true
+      broadcast({ event: 'sessions.changed', data: { at: Date.now() } })
+      return { title }
+    },
+    'session.delete'(params) {
+      const id = String(params?.sessionId || '')
+      const session = sessions.get(id)
+      if (!session) return { error: 'no-session' }
+      if (liveSessions.has(id)) return { error: 'session-active' }
+      try {
+        fs.unlinkSync(session.file)
+      } catch (err) {
+        return { error: `delete-failed: ${err.message}` }
+      }
+      sessions.delete(id)
+      state.archived = state.archived.filter(value => value !== id)
+      state.pinned = state.pinned.filter(value => value !== id)
+      delete state.titles[id]
+      if (state.sessionSettings) delete state.sessionSettings[id]
+      saveState()
+      sessionsDirty = true
+      broadcast({ event: 'sessions.changed', data: { at: Date.now() } })
+      return { deleted: true }
+    },
+    // ---- what the computer is running, and how ----
+    'models.list'() {
+      refreshSessionsIfStale()
+      return modelCatalog()
+    },
+    'session.settings'(params) {
+      const id = String(params?.sessionId || '')
+      if (!id) return { error: 'no-session' }
+      const patch = {}
+      if (typeof params?.model === 'string' && params.model) patch.model = params.model
+      if (typeof params?.permission === 'string' && params.permission) patch.permission = params.permission
+      setSessionExtra(id, patch)
+      const live = liveSessions.get(id)
+      if (live) {
+        if (patch.model) touchLive(id, { model: patch.model })
+        if (patch.permission) touchLive(id, { permission: patch.permission })
+      }
+      sessionsDirty = true
+      broadcast({ event: 'sessions.changed', data: { at: Date.now() } })
+      return { ...sessionExtras(id) }
+    },
+    // ---- a picture the transcript refers to ----
+    'media.read'(params) {
+      const id = String(params?.sessionId || '')
+      const target = resolveMediaPath(id, params?.path)
+      if (!target) return { error: 'media-missing' }
+      try {
+        const data = fs.readFileSync(target)
+        if (data.length > MAX_UPLOAD_BYTES) return { error: 'media-too-large' }
+        return {
+          mediaType: MEDIA_TYPES[path.extname(target).toLowerCase()] || 'application/octet-stream',
+          data: data.toString('base64'),
+        }
+      } catch (err) {
+        return { error: `media-failed: ${err.message}` }
+      }
+    },
+    'device.forget'(params) {
+      const id = String(params?.deviceId || '')
+      state.devices = state.devices.filter(d => d.id !== id)
+      saveState()
+      broadcast({ event: 'devices.changed', data: { devices: devicesPublic() } })
+      return { ok: true }
+    },
+  }
+}
+
+// ------------------------------------------------------------------- waking
+
+// One CLI per session at a time: two runs on the same transcript would both
+// write it.
+const wakers = new Map()
+
+/// Starts this task again on the computer and hands it [text] as the next
+/// prompt, in the task's own workspace. Print mode (`-p`) is the one entry
+/// point that works without a terminal attached and still appends to the same
+/// Starts a task that does not exist yet: the phone's 新对话 names a working
+/// directory and a first message, and the CLI writes the transcript under it
+/// with an id the phone can open right away.
+function createSession(text, cwd, model, permission) {
+  const exe = claudeExecutable()
+  if (!exe) return { error: 'claude-missing' }
+  const id = crypto.randomUUID()
+  const dir = cwd && fs.existsSync(cwd) ? cwd : HOME
+  const args = ['-p', text, '--session-id', id]
+  if (model) args.push('--model', model)
+  if (permission) args.push('--permission-mode', permission)
+  try {
+    const child = spawn(exe, args, {
+      cwd: dir,
+      windowsHide: true,
+      detached: true,
+      stdio: 'ignore',
+      env: { ...process.env, ...claudeEnv() },
+    })
+    child.on('error', () => {})
+    child.unref()
+  } catch (err) {
+    return { error: `wake-failed: ${err.message}` }
+  }
+  if (model || permission) {
+    setSessionExtra(id, { ...(model ? { model } : {}), ...(permission ? { permission } : {}) })
+  }
+  waking.add(id)
+  sessionsDirty = true
+  broadcast({ event: 'session.status', data: { sessionId: id, status: 'working', waking: true } })
+  return { sessionId: id }
+}
+
+/// transcript, so the phone sees the turn stream in as usual.
+function wakeSession(id, text) {
+  const session = sessions.get(id)
+  if (!session) return 'no-session'
+  if (wakers.has(id)) {
+    enqueueCommand(id, { type: 'prompt', text })
+    return ''
+  }
+  const exe = claudeExecutable()
+  if (!exe) return 'claude-missing'
+  const extras = sessionExtras(id)
+  const args = ['-p', text, '--resume', id]
+  if (extras.model) args.push('--model', extras.model)
+  if (extras.permission) args.push('--permission-mode', extras.permission)
+  let child
+  try {
+    child = spawn(exe, args, {
+      cwd: session.cwd || HOME,
+      windowsHide: true,
+      detached: true,
+      stdio: 'ignore',
+      env: { ...process.env, ...claudeEnv() },
+    })
+  } catch (err) {
+    return `wake-failed: ${err.message}`
+  }
+  wakers.set(id, child)
+  waking.add(id)
+  sessionsDirty = true
+  broadcast({ event: 'session.status', data: { sessionId: id, status: 'working', waking: true } })
+  const finish = () => {
+    if (wakers.get(id) === child) wakers.delete(id)
+    waking.delete(id)
+    const record = sessions.get(id)
+    if (record) {
+      const before = record.messages.length
+      readNewLines(record)
+      if (record.messages.length > before) {
+        broadcast({ event: 'session.message', data: { sessionId: id, messages: record.messages.slice(before) } })
+      }
+    }
+    sessionsDirty = true
+    broadcast({ event: 'session.status', data: { sessionId: id, status: 'offline', waking: false } })
+  }
+  child.on('exit', finish)
+  child.on('error', finish)
+  return ''
+}
+
+/// Environment for the CLI that wakes a task. Claude Desktop starts its own
+/// sessions with a provider base URL and key that a bare `claude` run does not
+/// have (a 3p/proxy deployment); `~/.claude-remote/config.json`'s `claudeEnv`
+/// supplies them, so a woken task reaches the same model the app does.
+function claudeEnv() {
+  try {
+    const raw = fs.readFileSync(path.join(STATE_DIR, 'config.json'), 'utf8')
+    const parsed = JSON.parse(raw)
+    if (parsed.claudeEnv && typeof parsed.claudeEnv === 'object') {
+      const out = {}
+      for (const [key, value] of Object.entries(parsed.claudeEnv)) {
+        if (typeof key === 'string' && typeof value === 'string') out[key] = value
+      }
+      return out
+    }
+  } catch {}
+  return {}
+}
+
+let claudePath = ''
+/// The Claude Code command line this computer runs tasks with. Claude Desktop
+/// ships its own copy (`%LOCALAPPDATA%\Claude-3p\claude-code\<version>\<hash>\
+/// claude.exe`), which is the one that shares this machine's transcripts and
+/// sign-in; `~/.claude-remote/config.json` may name another.
+function claudeExecutable() {
+  if (claudePath) return claudePath
+  const candidates = []
+  try {
+    const raw = fs.readFileSync(path.join(STATE_DIR, 'config.json'), 'utf8')
+    const parsed = JSON.parse(raw)
+    if (typeof parsed.claudePath === 'string' && parsed.claudePath) candidates.push(parsed.claudePath)
+  } catch {}
+  const local = process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local')
+  const bundled = path.join(local, 'Claude-3p', 'claude-code')
+  try {
+    const versions = fs
+      .readdirSync(bundled, { withFileTypes: true })
+      .filter(entry => entry.isDirectory())
+      .map(entry => entry.name)
+      .sort(compareVersions)
+      .reverse()
+    for (const version of versions) {
+      let hashes = []
+      try {
+        hashes = fs.readdirSync(path.join(bundled, version), { withFileTypes: true }).filter(e => e.isDirectory())
+      } catch {
+        continue
+      }
+      for (const hash of hashes) candidates.push(path.join(bundled, version, hash.name, 'claude.exe'))
+    }
+  } catch {}
+  candidates.push(path.join(HOME, 'AppData', 'Roaming', 'npm', 'claude.cmd'))
+  candidates.push('claude')
+  for (const candidate of candidates) {
+    if (candidate === 'claude') {
+      claudePath = candidate
+      return candidate
+    }
+    try {
+      if (fs.statSync(candidate).isFile()) {
+        claudePath = candidate
+        return candidate
+      }
+    } catch {}
+  }
+  return ''
+}
+
+function compareVersions(a, b) {
+  const left = a.split(/[.-]/).map(part => Number(part) || 0)
+  const right = b.split(/[.-]/).map(part => Number(part) || 0)
+  for (let i = 0; i < Math.max(left.length, right.length); i++) {
+    const delta = (left[i] || 0) - (right[i] || 0)
+    if (delta) return delta
+  }
+  return 0
+}
+
+function hostInfo() {
+  return {
+    id: state.hostId,
+    name: state.hostName,
+    platform: `${os.platform()} ${os.release()}`,
+    version: VERSION,
+    addresses: lanAddresses(),
+    port: TCP_PORT,
+  }
+}
+
+let lastRefresh = 0
+function refreshSessionsIfStale() {
+  const now = Date.now()
+  if (sessionsDirty || now - lastRefresh > 4000) {
+    refreshSessions()
+    lastRefresh = now
+    sessionsDirty = false
+  }
+}
+
+const tcpServer = net.createServer(socket => {
+  const ip = socket.remoteAddress || ''
+  if (!isPrivateIp(ip)) {
+    socket.destroy()
+    return
+  }
+  socket.setEncoding('utf8')
+  socket.setNoDelay(true)
+  const client = { socket, ip, device: null, buffer: '' }
+  clients.add(socket)
+  socket.on('data', async chunk => {
+    client.buffer += chunk
+    if (client.buffer.length > MAX_LINE_BYTES) {
+      socket.destroy()
+      return
+    }
+    let index
+    while ((index = client.buffer.indexOf('\n')) >= 0) {
+      const line = client.buffer.slice(0, index)
+      client.buffer = client.buffer.slice(index + 1)
+      if (!line.trim()) continue
+      let request
+      try {
+        request = JSON.parse(line)
+      } catch {
+        continue
+      }
+      if (!request || typeof request !== 'object') continue
+      const method = methods(socket, client)[request.method]
+      if (!method) {
+        send(socket, { id: request.id, ok: false, error: 'unknown-method' })
+        continue
+      }
+      // Every method but pair/hello answers devices only.
+      if (request.method !== 'pair' && request.method !== 'hello' && !client.device) {
+        send(socket, { id: request.id, ok: false, error: 'unauthorized' })
+        continue
+      }
+      let result
+      try {
+        // A method may answer later (the gateway catalogue is read over the
+        // network); everything else answers at once.
+        result = await method(request.params || {})
+      } catch (err) {
+        result = { error: `internal: ${err.message}` }
+      }
+      if (result && result.error) send(socket, { id: request.id, ok: false, error: result.error })
+      else send(socket, { id: request.id, ok: true, result: result || {} })
+    }
+  })
+  socket.on('error', () => {})
+  socket.on('close', () => clients.delete(socket))
+})
+
+tcpServer.listen(TCP_PORT, '0.0.0.0', () => {
+  console.log(`claude-remote: tcp ${TCP_PORT}, control ${CONTROL_PORT}, code ${pairCode}`)
+})
+
+const udp = require('dgram').createSocket('udp4')
+udp.on('message', (message, remote) => {
+  if (!isPrivateIp(remote.address)) return
+  let request
+  try {
+    request = JSON.parse(message.toString('utf8'))
+  } catch {
+    return
+  }
+  if (!request || request.service !== 'claude-remote' || request.method !== 'discover') return
+  if (state.discovery === false) return
+  const reply = Buffer.from(
+    JSON.stringify({
+      service: 'claude-remote',
+      version: VERSION,
+      host: hostInfo(),
+      pair: true,
+    }),
+  )
+  udp.send(reply, remote.port, remote.address)
+})
+udp.bind(UDP_PORT, () => {
+  try {
+    udp.setBroadcast(true)
+  } catch {}
+})
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let body = ''
+    req.on('data', chunk => {
+      body += chunk
+      if (body.length > 1024 * 1024) {
+        reject(new Error('body too large'))
+        req.destroy()
+      }
+    })
+    req.on('end', () => resolve(body))
+    req.on('error', reject)
+  })
+}
+
+function json(res, status, value) {
+  const body = JSON.stringify(value)
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(body),
+  })
+  res.end(body)
+}
+
+let qrModule
+async function qrAscii(text) {
+  try {
+    if (qrModule === undefined) {
+      qrModule = require('qrcode')
+    }
+    return await qrModule.toString(text, { type: 'utf8', small: true, errorCorrectionLevel: 'M' })
+  } catch {
+    return null
+  }
+}
+
+const control = http.createServer(async (req, res) => {
+  const ip = req.socket.remoteAddress || ''
+  if (!isPrivateIp(ip)) {
+    res.writeHead(403)
+    res.end()
+    return
+  }
+  const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`)
+  try {
+    if (req.method === 'GET' && url.pathname === '/health') {
+      const uri = pairUri(pairCode)
+      return json(res, 200, {
+        service: 'claude-remote',
+        version: VERSION,
+        host: hostInfo(),
+        pairCode,
+        pairUri: uri,
+        qrAscii: await qrAscii(uri),
+        devices: devicesPublic(),
+        live: [...liveSessions.keys()],
+        discovery: state.discovery !== false,
+      })
+    }
+    if (req.method === 'GET' && url.pathname === '/devices') {
+      return json(res, 200, { devices: devicesPublic() })
+    }
+    if (req.method === 'GET' && url.pathname === '/live/last-result') {
+      const id = url.searchParams.get('sessionId') || ''
+      return json(res, 200, { result: commandResults.get(id) || null })
+    }
+    if (req.method === 'GET' && url.pathname === '/sessions') {
+      refreshSessionsIfStale()
+      return json(res, 200, { sessions: listSessionSummaries() })
+    }
+    if (req.method === 'POST' && url.pathname === '/live/register') {
+      const body = JSON.parse((await readBody(req)) || '{}')
+      const id = String(body.sessionId || '')
+      if (!id) return json(res, 400, { error: 'missing sessionId' })
+      if (body.transcriptPath && !sessions.has(id)) {
+        const record = emptySession(id, body.transcriptPath)
+        if (body.cwd) {
+          record.cwd = body.cwd
+          record.project = path.basename(body.cwd)
+        }
+        if (body.title) record.title = body.title
+        sessions.set(id, record)
+        readNewLines(record)
+      }
+      touchLive(id, {
+        cwd: body.cwd || '',
+        model: body.model || '',
+        title: body.title || '',
+        status: 'idle',
+        currentTool: '',
+      })
+      return json(res, 200, { ok: true, pairCode, pairUri: pairUri(pairCode) })
+    }
+    if (req.method === 'POST' && url.pathname === '/live/event') {
+      const body = JSON.parse((await readBody(req)) || '{}')
+      const id = String(body.sessionId || '')
+      if (!id) return json(res, 400, { error: 'missing sessionId' })
+      const patch = { cwd: body.cwd }
+      if (body.status) patch.status = body.status
+      if (body.type === 'tool.start') {
+        patch.status = 'working'
+        patch.currentTool = body.tool || ''
+      } else if (body.type === 'tool.end') {
+        patch.currentTool = ''
+      } else if (body.type === 'turn.start') {
+        patch.status = 'working'
+        patch.currentTool = ''
+        patch.turnId = body.turnId || ''
+      } else if (body.type === 'turn.complete') {
+        patch.status = 'idle'
+        patch.currentTool = ''
+        patch.turnId = ''
+      } else if (body.type === 'session.end') {
+        liveSessions.delete(id)
+        broadcast({ event: 'session.status', data: { sessionId: id, status: 'offline', live: false } })
+        return json(res, 200, { ok: true })
+      }
+      if (body.title) patch.title = body.title
+      if (body.model) patch.model = body.model
+      touchLive(id, patch)
+      if (body.type === 'prompt') {
+        return json(res, 200, { ok: true })
+      }
+      return json(res, 200, { ok: true })
+    }
+    if (req.method === 'GET' && url.pathname === '/live/commands') {
+      const id = url.searchParams.get('sessionId') || ''
+      if (!id) return json(res, 400, { error: 'missing sessionId' })
+      touchLive(id, { status: liveSessions.get(id)?.status || 'idle' })
+      return json(res, 200, { commands: takeCommands(id) })
+    }
+    if (req.method === 'POST' && url.pathname === '/live/result') {
+      const body = JSON.parse((await readBody(req)) || '{}')
+      if (body.sessionId) {
+        const result = {
+          commandId: body.commandId,
+          ok: body.ok !== false,
+          error: typeof body.error === 'string' ? body.error : '',
+          at: Date.now(),
+        }
+        commandResults.set(body.sessionId, result)
+        touchLive(body.sessionId, {})
+        // The phone shows a queued prompt until its echo; a command that
+        // failed must come back to the composer instead of waiting forever.
+        broadcast({ event: 'command.result', data: { sessionId: body.sessionId, ...result } })
+      }
+      return json(res, 200, { ok: true })
+    }
+    if (req.method === 'POST' && url.pathname === '/rotate-code') {
+      pairCode = randomCode()
+      return json(res, 200, { pairCode, pairUri: pairUri(pairCode) })
+    }
+    if (req.method === 'POST' && url.pathname === '/discovery') {
+      const body = JSON.parse((await readBody(req)) || '{}')
+      state.discovery = body.enabled !== false
+      saveState()
+      return json(res, 200, { discovery: state.discovery })
+    }
+    json(res, 404, { error: 'not-found' })
+  } catch (err) {
+    json(res, 500, { error: err.message })
+  }
+})
+
+control.listen(CONTROL_PORT, '127.0.0.1')
+
+// ---------------------------------------------------------------- background
+
+setInterval(() => {
+  pruneLive()
+  // Tail the transcripts of live sessions so the phone sees new turns stream in.
+  for (const [id, live] of liveSessions) {
+    const session = sessions.get(id)
+    if (!session) continue
+    const before = session.messages.length
+    const changed = readNewLines(session)
+    if (changed && session.messages.length > before) {
+      broadcast({
+        event: 'session.message',
+        data: { sessionId: id, messages: session.messages.slice(before) },
+      })
+    }
+    if (session.updatedSeqs?.size) {
+      // Tool results attach to the call's own message: send it again, the
+      // phone merges by seq.
+      const updated = [...session.updatedSeqs]
+        .map(seq => session.messages.find(m => m.seq === seq))
+        .filter(Boolean)
+      session.updatedSeqs.clear()
+      if (updated.length) broadcast({ event: 'session.message', data: { sessionId: id, messages: updated } })
+    }
+    if (session.messages.length) {
+      const last = session.messages[session.messages.length - 1]
+      if (last.role === 'assistant' && live.status === 'working' && Date.now() - last.at > 2500) {
+        // The model answered in full but the turn event has not landed yet.
+      }
+    }
+  }
+  if (sessionsDirty) {
+    broadcast({ event: 'sessions.changed', data: { at: Date.now() } })
+    sessionsDirty = false
+  }
+}, 1000)
+
+setInterval(() => {
+  // Persist device lastSeen occasionally.
+  saveState()
+}, 60000)
+
+refreshSessions()
+lastRefresh = Date.now()
+sessionsDirty = false
+
+process.on('uncaughtException', err => {
+  console.error('claude-remote bridge error:', err.stack || err.message)
+})

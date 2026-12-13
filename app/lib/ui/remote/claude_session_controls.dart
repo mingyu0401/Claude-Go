@@ -1,0 +1,463 @@
+// The pieces a Claude task's header and composer share: its model chip (what
+// the computer is running, picked from what it has run), the permission pill
+// (Claude Code's own permission modes), and the context ring. They are drawn
+// with the chat's own glass and motion so a Claude conversation looks like any
+// other; only what they change differs — the computer, over the bridge.
+
+import 'dart:async';
+
+import 'package:flutter/material.dart';
+
+import '../../remote/claude/claude_remote_client.dart';
+import '../chat/widgets/permission_pill.dart' show PermissionPillMetrics;
+import '../common/app_sheet.dart';
+import '../common/pressable.dart';
+import '../common/smooth_size.dart';
+import '../common/sheet_title_bar.dart';
+import '../common/status_chip.dart';
+import '../common/status_dot.dart' show StatusTone;
+import '../common/text_scramble.dart';
+import '../settings/settings_widgets.dart' show SettingsTile;
+import '../theme/app_icons.dart';
+import '../theme/theme.dart';
+import 'claude_remote_widgets.dart';
+
+/// Claude Code's permission modes, as this app says them.
+String claudePermissionName(String mode) => switch (mode) {
+  'default' => '每次询问',
+  'acceptEdits' => '自动接受编辑',
+  'plan' => '只做计划',
+  'bypassPermissions' => '完全权限',
+  _ => '每次询问',
+};
+
+String claudePermissionHint(String mode) => switch (mode) {
+  'default' => '写文件、执行命令前都要你点一次。',
+  'acceptEdits' => '文件改动直接写入，命令仍要确认。',
+  'plan' => '只读地探索并给出计划，不改任何文件。',
+  'bypassPermissions' => '不再询问，命令与写入都直接执行。',
+  _ => '',
+};
+
+/// The modes a picker offers, loosest last.
+const claudePermissionModes = ['default', 'acceptEdits', 'plan', 'bypassPermissions'];
+
+/// Whether the mode is looser than the ordinary one (the pill warns then).
+bool claudePermissionRisky(String mode) => mode == 'bypassPermissions' || mode == 'acceptEdits';
+
+/// A model's short name: `mythos-magpie-1505138152[1m]` → `magpie-1505138152`.
+String claudeModelShortName(String id) {
+  var name = id.trim();
+  final bracket = name.indexOf('[');
+  if (bracket > 0) name = name.substring(0, bracket);
+  final slash = name.lastIndexOf('/');
+  if (slash >= 0) name = name.substring(slash + 1);
+  final dash = name.indexOf('-');
+  if (dash > 0 && dash < 8) name = name.substring(dash + 1);
+  return name.isEmpty ? id : name;
+}
+
+/// What the chip says: the gateway's own name for the model when it has one
+/// (a routing group's label), else the id's short form.
+String _chipName(String model, ClaudeRemoteCatalog? catalog) {
+  for (final entry in catalog?.models ?? const <ClaudeRemoteModel>[]) {
+    if (entry.id == model && entry.name.isNotEmpty) return entry.name;
+  }
+  return claudeModelShortName(model);
+}
+
+/// 顶栏右侧的模型胶囊, in the chat's chrome glass: what this task runs with,
+/// and a tap to pick another of the models this computer has run.
+class ClaudeModelChip extends StatelessWidget {
+  const ClaudeModelChip({
+    super.key,
+    required this.model,
+    required this.catalog,
+    required this.onSelected,
+    this.grouped = false,
+    this.enabled = true,
+  });
+
+  final String model;
+  final ClaudeRemoteCatalog? catalog;
+  final ValueChanged<String> onSelected;
+  final bool grouped;
+  final bool enabled;
+
+  static const _padStart = 12.0;
+  static const _padEnd = 8.0;
+  static const _chevron = 16.0;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final style = theme.textTheme.labelMedium?.copyWith(fontSize: 13);
+    final label = model.isEmpty ? '选择模型' : _chipName(model, catalog);
+    void open() => unawaited(showClaudeModelSheet(context, current: model, catalog: catalog, onSelected: onSelected));
+    return GlassSurface(
+      tier: GlassTier.chrome,
+      style: DshThemeStyle.of(context).headerGlass(theme.colorScheme),
+      stadium: true,
+      grouped: grouped,
+      onTap: enabled ? open : null,
+      child: Semantics(
+        button: true,
+        label: '模型：$label',
+        onTap: enabled ? open : null,
+        excludeSemantics: true,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 44),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(_padStart, 0, _padEnd, 0),
+            child: SmoothSize(
+              duration: AppMotion.of(context, AppMotion.standard),
+              curve: AppMotion.std,
+              alignment: Alignment.centerRight,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Flexible(
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(maxWidth: MediaQuery.textScalerOf(context).scale(13) * 10),
+                      child: TextScramble(label, maxLines: 1, overflow: TextOverflow.ellipsis, style: style),
+                    ),
+                  ),
+                  Icon(AppIcons.expand, size: _chevron, color: theme.colorScheme.onSurfaceVariant),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 模型弹层: every model this computer's gateway serves, then anything its
+/// transcripts used that the gateway no longer lists. Names are the gateway's
+/// own ("ds4.1f 400K · routing group"), so a routing group is recognisable.
+Future<void> showClaudeModelSheet(
+  BuildContext context, {
+  required String current,
+  required ClaudeRemoteCatalog? catalog,
+  required ValueChanged<String> onSelected,
+}) {
+  return showAppSheet<void>(
+    context,
+    isScrollControlled: true,
+    builder: (sheet) {
+      final models = catalog?.models ?? const <ClaudeRemoteModel>[];
+      return SafeArea(
+        top: false,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(sheet).height * 0.8),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const SheetTitleBar('选择模型'),
+                if (models.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(SheetTitleBar.inset, 4, SheetTitleBar.inset, 24),
+                    child: Text(
+                      '这台电脑还没有可用模型。确认它的模型网关（如 magpie）正在运行。',
+                      style: Theme.of(sheet).textTheme.bodySmall,
+                    ),
+                  )
+                else
+                  SheetGroup(
+                    margin: const EdgeInsets.symmetric(horizontal: SheetTitleBar.inset),
+                    children: [
+                      for (final model in models)
+                        SettingsTile(
+                          tinted: false,
+                          chevron: false,
+                          icon: model.id == current ? AppIcons.done : AppIcons.model,
+                          // The whole name: a routing group's label is how a
+                          // person tells two of them apart.
+                          title: model.label,
+                          titleMaxLines: 2,
+                          subtitle: model.id == current
+                              ? '这个任务正在用'
+                              : (model.id == catalog?.preferred ? '电脑的默认模型' : null),
+                          onTap: () {
+                            Navigator.pop(sheet);
+                            if (model.id != current) onSelected(model.id);
+                          },
+                        ),
+                    ],
+                  ),
+                const SizedBox(height: 20),
+              ],
+            ),
+          ),
+        ),
+      );
+    },
+  );
+}
+
+/// 发送框上方的权限选择: Claude Code's permission mode for this task. Drawn like
+/// the chat's own permission pill — warning colours once it is looser than
+/// asking — and a tap lists the modes.
+class ClaudePermissionPill extends StatelessWidget {
+  const ClaudePermissionPill({super.key, required this.mode, required this.onSelected});
+
+  final String mode;
+  final ValueChanged<String> onSelected;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final dsh = DshColors.of(context);
+    final risky = claudePermissionRisky(mode);
+    final fg = risky ? dsh.onWarningContainer : theme.colorScheme.onSurfaceVariant;
+    final name = claudePermissionName(mode);
+    void open() => unawaited(showClaudePermissionSheet(context, current: mode, onSelected: onSelected));
+    return Semantics(
+      button: true,
+      label: '权限：$name',
+      onTap: open,
+      excludeSemantics: true,
+      child: Material(
+        color: risky
+            ? Color.alphaBlend(dsh.warningContainer.withValues(alpha: 0.94), theme.colorScheme.surface)
+            : theme.colorScheme.onSurface.withValues(alpha: 0.06),
+        shape: StadiumBorder(
+          side: BorderSide(
+            color: risky ? dsh.warning.withValues(alpha: 0.35) : theme.colorScheme.onSurface.withValues(alpha: 0.08),
+            width: 0.5,
+          ),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: open,
+          child: SizedBox(
+            height: PermissionPillMetrics.height,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: PermissionPillMetrics.inset),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(
+                    risky ? AppIcons.permissionRisky : AppIcons.permissions,
+                    size: PermissionPillMetrics.icon,
+                    color: fg,
+                  ),
+                  const SizedBox(width: 6),
+                  Flexible(
+                    child: Text(
+                      name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: theme.textTheme.labelMedium?.copyWith(color: fg),
+                    ),
+                  ),
+                  const SizedBox(width: 4),
+                  SizedBox.square(
+                    dimension: PermissionPillMetrics.icon,
+                    child: Icon(AppIcons.disclosure, size: 14, color: fg),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+Future<void> showClaudePermissionSheet(
+  BuildContext context, {
+  required String current,
+  required ValueChanged<String> onSelected,
+}) {
+  return showAppSheet<void>(
+    context,
+    builder: (sheet) => SafeArea(
+      top: false,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const SheetTitleBar('权限'),
+          SheetGroup(
+            margin: const EdgeInsets.symmetric(horizontal: SheetTitleBar.inset),
+            children: [
+              for (final mode in claudePermissionModes)
+                SettingsTile(
+                  tinted: false,
+                  chevron: false,
+                  icon: claudePermissionRisky(mode) ? AppIcons.permissionRisky : AppIcons.permissions,
+                  title: claudePermissionName(mode),
+                  subtitle: claudePermissionHint(mode),
+                  trailing: mode == current ? const Icon(AppIcons.done, size: 18) : null,
+                  onTap: () {
+                    Navigator.pop(sheet);
+                    if (mode != current) onSelected(mode);
+                  },
+                ),
+            ],
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(SheetTitleBar.inset, 10, SheetTitleBar.inset, 20),
+            child: Text(
+              '改的是这台电脑上该任务的权限模式；下次从手机唤醒它时也照这个来。',
+              style: Theme.of(sheet).textTheme.bodySmall,
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+/// 发送框里的上下文占用: the same small ring and percentage as the DSH chat, fed
+/// by the task's last prompt tokens over the window the computer compacts at.
+class ClaudeContextRing extends StatelessWidget {
+  const ClaudeContextRing({super.key, required this.tokens, required this.window});
+
+  final int tokens;
+  final int window;
+
+  @override
+  Widget build(BuildContext context) {
+    if (tokens <= 0 || window <= 0) return const SizedBox.shrink();
+    final fraction = (tokens / window).clamp(0.0, 1.0);
+    final theme = Theme.of(context);
+    final dsh = DshColors.of(context);
+    final tone = fraction > 0.85
+        ? dsh.danger
+        : fraction >= 0.6
+        ? dsh.warning
+        : theme.colorScheme.primary;
+    final label = '${(fraction * 100).round()}%';
+    return Tooltip(
+      message: '上下文 ${_compact(tokens)} / ${_compact(window)}',
+      child: Semantics(
+        label: '上下文占用 $label',
+        excludeSemantics: true,
+        child: SizedBox(
+          height: 36,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 6),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                CustomPaint(
+                  size: const Size.square(15),
+                  painter: _ClaudeRingPainter(
+                    fraction: fraction,
+                    track: theme.colorScheme.onSurface.withValues(alpha: 0.12),
+                    fill: tone,
+                  ),
+                ),
+                const SizedBox(width: 5),
+                Text(
+                  label,
+                  style: AppType.monoLabel(
+                    color: fraction >= 0.6 ? tone : dsh.textTertiary,
+                    weight: FontWeight.w500,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  static String _compact(int value) => value >= 1000 ? '${(value / 1000).round()}k' : '$value';
+}
+
+class _ClaudeRingPainter extends CustomPainter {
+  const _ClaudeRingPainter({required this.fraction, required this.track, required this.fill});
+
+  final double fraction;
+  final Color track;
+  final Color fill;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final rect = Offset.zero & size;
+    final stroke = size.shortestSide * 0.16;
+    final paint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = stroke
+      ..strokeCap = StrokeCap.round;
+    canvas.drawArc(rect.deflate(stroke / 2), 0, 6.2832, false, paint..color = track);
+    if (fraction > 0) {
+      canvas.drawArc(rect.deflate(stroke / 2), -1.5708, 6.2832 * fraction, false, paint..color = fill);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_ClaudeRingPainter old) =>
+      old.fraction != fraction || old.track != track || old.fill != fill;
+}
+
+/// The drawer row's status while a task is being started again from the phone.
+StatusTone claudeRowTone(ClaudeRemoteSession session) {
+  if (session.waking) return StatusTone.busy;
+  return claudeRemoteStatusTone(session);
+}
+
+String claudeRowStatusLabel(ClaudeRemoteSession session) {
+  if (session.waking) return '唤醒中';
+  return claudeRemoteStatusLabel(session);
+}
+
+/// A pressable row of the drawer's action sheet: 44 high, an icon and words.
+class ClaudeActionTile extends StatelessWidget {
+  const ClaudeActionTile({
+    super.key,
+    required this.icon,
+    required this.title,
+    this.subtitle,
+    this.danger = false,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String title;
+  final String? subtitle;
+  final bool danger;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final color = danger ? DshColors.of(context).danger : theme.colorScheme.onSurface;
+    return Pressable(
+      child: InkWell(
+        onTap: onTap,
+        customBorder: Squircle.border(AppShape.md),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          child: Row(
+            children: [
+              Icon(icon, size: 20, color: color),
+              const SizedBox(width: 16),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(title, style: theme.textTheme.bodyLarge?.copyWith(color: color)),
+                    if (subtitle != null)
+                      Text(
+                        subtitle!,
+                        style: theme.textTheme.bodySmall?.copyWith(color: DshColors.of(context).textTertiary),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
