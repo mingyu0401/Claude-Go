@@ -338,7 +338,7 @@ DSH_BETA_TOKEN_FILE= bash tooling/build-apk.sh --dry-run -f all
 
 ## 授权范围与再发布
 
-本项目以 [AGPL-3.0](LICENSE) 开源，源自 [dsh-Go](https://github.com/ccch1mneyyy/dsh-go)（作者 [ccch1mneyyy](https://github.com/ccch1mneyyy)）。按 AGPL-3.0 保留上游的版权、许可与修改声明；本分支的改动见仓库的 git 历史。
+本项目以 [AGPL-3.0](LICENSE) 开源，源自 [dsh-Go](https://github.com/ccch1mneyyy/dsh-go)（作者 [ccch1mneyyy](https://github.com/ccch1mneyyy)）。按 AGPL-3.0 保留上游的版权、许可与修改声明；本分支的改动见仓库首个提交的说明，以及各模块的 README（如 [claude-remote-plugin/README.md](claude-remote-plugin/README.md)）。
 
 - **标注来源**：基于本项目改造并发布时，请在仓库说明、应用「关于」页和发布页面标注本仓库 <https://github.com/mingyu0401/Claude-Go> 与上游 <https://github.com/ccch1mneyyy/dsh-go>，并按适用许可证保留版权、许可及修改声明。
 - **名称与素材**：DSH Go 的名称、标识，以及 Deepy、鲸娘形象不在 AGPL 授权范围内；本分支改用 `Claude Go` 作为应用名，素材条款见 [ASSETS.md](ASSETS.md)。
