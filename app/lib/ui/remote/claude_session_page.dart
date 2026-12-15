@@ -214,6 +214,10 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
     return p.maxScrollExtent - p.pixels < 140;
   }
 
+  /// The turn still running on the computer (index into the derived turns);
+  /// its process row keeps its clock running.
+  int? _liveTurn;
+
   final _listScroll = _ScrollHandle();
 
   /// The bridge went away and came back: this page's client is dead, so
@@ -614,14 +618,19 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
   Widget build(BuildContext context) {
     final working = _session.isWorking;
     final conversation = claudeConversation(_messages, working: working, model: _session.model);
-    final fold = ref.watch(settingsProvider.select((s) => s.foldCompletedTurns));
+    // Every turn folds into one process row, as Claude Desktop draws them; the
+    // turn still running keeps its row open, its clock running and its plan
+    // ticking over. (The list is told no turn is open, so the running turn
+    // folds too; `_liveTurn` says which row that is.)
     final rows = deriveRows(
       items: conversation.items,
       turns: conversation.turns,
-      running: working,
+      running: false,
       pending: _pending,
-      foldTurns: fold,
+      foldTurns: true,
     );
+    final liveTurn = conversation.liveTurn ? conversation.turns.length - 1 : null;
+    _liveTurn = liveTurn;
     final headerHeight = ChatHeader.heightOf(context);
     final title = _session.title.trim();
     final status = HeaderStatus(
@@ -860,7 +869,7 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
       ),
       ToolCallRow(:final item, :final card) => ToolRow(item: item, card: card, onRespond: _noRespond),
       ToolGroupRow(:final tools, :final live) => ToolGroup(tools: tools, live: live, onRespond: _noRespond),
-      final TurnProcessRow row => ClaudeTurnProcess(row: row),
+      final TurnProcessRow row => ClaudeTurnProcess(row: row, live: _liveTurn != null && row.trace.turn == _liveTurn),
       NoticeRowData(:final item) => NoticeRow(item: item),
       ChangeCardRow(:final files) => ChangeCard(files: files),
       CommandNoticeRow(:final notice) => CommandRow(notice: notice),

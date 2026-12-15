@@ -28,9 +28,11 @@ String claudeUserTextWithImages(String raw, {required bool hasImages}) {
   return hasImages && text == '（附件）' ? '' : text;
 }
 
-/// The conversation's items and turns. [working] leaves the last turn open
-/// (the reply still coming in); otherwise every turn is closed as completed.
-({List<ChatItem> items, List<TurnTrace> turns}) claudeConversation(
+/// The conversation's items and turns. Every turn is closed so the chat list
+/// folds each one into its process row (Claude Desktop's look); [working] only
+/// marks the last turn as still going on, so its row can keep its clock
+/// running and its steps open.
+({List<ChatItem> items, List<TurnTrace> turns, bool liveTurn}) claudeConversation(
   List<ClaudeRemoteMessage> messages, {
   required bool working,
   String model = '',
@@ -65,15 +67,14 @@ String claudeUserTextWithImages(String raw, {required bool hasImages}) {
         .sublist(first, last + 1)
         .any((message) => message.role == 'assistant' || message.role == 'tool');
     if (!hasReply) continue;
-    final open = working && t == ranges.length - 1;
     turns.add(
       TurnTrace(
         turn: turns.length,
         startSeq: messages[first].seq,
         start: _time(messages[first]),
-        endSeq: open ? null : messages[last].seq,
-        end: open ? null : _time(messages[last]),
-        endReason: open ? null : const TurnEndReason('completed'),
+        endSeq: messages[last].seq,
+        end: _time(messages[last]),
+        endReason: const TurnEndReason('completed'),
         spans: [
           for (var step = 0, i = first; i <= last; i++)
             if (messages[i].role == 'assistant')
@@ -140,8 +141,21 @@ String claudeUserTextWithImages(String raw, {required bool hasImages}) {
         items.add(NoticeChatItem(seq: m.seq, kind: 'info', text: m.text));
     }
   }
-  return (items: items, turns: turns);
+  return (items: items, turns: turns, liveTurn: working && _hasOpenWork(messages, lastRange));
 }
 
 DateTime _time(ClaudeRemoteMessage message) =>
     DateTime.fromMillisecondsSinceEpoch(message.at > 0 ? message.at : DateTime.now().millisecondsSinceEpoch);
+
+/// Whether the last prompt's work has not all landed yet: its tools have run
+/// but none has answered, or the answer is still coming. A transcript that has
+/// already caught up says the turn is over even if the computer's status lags.
+bool _hasOpenWork(List<ClaudeRemoteMessage> messages, (int, int)? lastRange) {
+  if (lastRange == null) return false;
+  for (var i = lastRange.$1; i <= lastRange.$2; i++) {
+    final m = messages[i];
+    if (m.role == 'tool' && m.result.isEmpty) return true;
+    if (m.role == 'assistant' && m.text.trim().isNotEmpty) return false;
+  }
+  return false;
+}

@@ -936,20 +936,20 @@ function liveRegistry() {
 }
 
 /// What the bridge knows about a task being live: the plugin's registration
-/// first, then a wake engine this bridge runs, then the CLI's own registry.
+/// first, then an engine the wake host runs for it, then the CLI's own registry.
 function liveOf(sessionId) {
   const plugin = liveSessions.get(sessionId)
   if (plugin) return plugin
-  const engine = wakeEngines.get(sessionId)
-  if (engine && engine.child.exitCode === null) {
+  const engine = wakeHostEngines.get(sessionId)
+  if (engine && engine.live) {
     return {
-      status: engine.busy ? 'working' : 'idle',
+      status: engine.status === 'working' ? 'working' : 'idle',
       currentTool: engine.currentTool || '',
       turnId: '',
       cwd: engine.cwd,
       model: engine.model || '',
       title: '',
-      lastSeen: engine.lastSeen,
+      lastSeen: engine.lastSeen || Date.now(),
     }
   }
   const registry = liveRegistry().get(sessionId)
@@ -965,6 +965,30 @@ function liveOf(sessionId) {
     }
   }
   return null
+}
+
+/// Whether the wake host runs an engine for [sessionId], or null.
+function ownEngine(sessionId) {
+  const engine = wakeHostEngines.get(sessionId)
+  return engine && engine.live ? engine : null
+}
+
+/// Whether some other Claude Code process (Claude Desktop's window, a terminal)
+/// is running this task. Two engines on one transcript both append to it, and
+/// neither sees the other's turns in its own window: the phone's words then
+/// never show up on the computer.
+function externalLive(sessionId) {
+  const registry = liveRegistry().get(sessionId)
+  if (!registry) return false
+  const engine = wakeHostEngines.get(sessionId)
+  return !(engine && engine.live && engine.pid === registry.pid)
+}
+
+function stopEngine(engine) {
+  if (!engine) return
+  wakeHostEngines.delete(engine.sessionId || engine.id)
+  waking.delete(engine.sessionId || engine.id)
+  void wakeHostRequest('stop', { sessionId: engine.sessionId || engine.id }).catch(() => {})
 }
 
 function enqueueCommand(sessionId, command) {
@@ -1150,7 +1174,7 @@ function methods(socket, client) {
       const body = notes ? `${text}\n\n${notes}` : text
       return createSession(body, cwd, String(params?.model || ''), String(params?.permission || ''), String(params?.effort || ''))
     },
-    'session.prompt'(params) {
+    'session.prompt': async params => {
       const id = String(params?.sessionId || '')
       const files = Array.isArray(params?.files) ? params.files : []
       let text = String(params?.text || '').trim()
@@ -1164,6 +1188,21 @@ function methods(socket, client) {
       }
       if (!text) return { error: 'empty' }
       const mode = ['now', 'steer', 'queue', 'interrupt'].includes(params?.mode) ? params.mode : 'now'
+      // A task running in Claude Desktop is handed the words through the
+      // plugin's command queue, so they land in the window the person is
+      // watching. A bridge engine of our own for the same task is stood down:
+      // two engines on one transcript desync the computer's window.
+      if (externalLive(id)) {
+        stopEngine(ownEngine(id))
+        let commandId
+        if (mode === 'interrupt') {
+          enqueueCommand(id, { type: 'abort' })
+          commandId = enqueueCommand(id, { type: 'prompt', text, interrupt: true })
+        } else {
+          commandId = enqueueCommand(id, { type: mode === 'steer' ? 'steer' : 'prompt', text })
+        }
+        return { queued: true, commandId }
+      }
       const live = liveSessions.get(id)
       if (live) {
         let commandId
@@ -1175,42 +1214,39 @@ function methods(socket, client) {
         }
         return { queued: true, commandId }
       }
-      const engine = wakeEngines.get(id)
-      if (engine && engine.child.exitCode === null) {
-        if (mode === 'interrupt') engineInterrupt(engine)
-        engineSendPrompt(engine, text)
-        return { queued: true, commandId: '', waking: false }
-      }
-      if (liveRegistry().has(id)) {
-        // Running in Claude Desktop; the plugin hook picks this up as its
-        // command poller attaches (or already has — the registration can lag).
-        let commandId
-        if (mode === 'interrupt') {
-          enqueueCommand(id, { type: 'abort' })
-          commandId = enqueueCommand(id, { type: 'prompt', text, interrupt: true })
-        } else {
-          commandId = enqueueCommand(id, { type: mode === 'steer' ? 'steer' : 'prompt', text })
+      const engine = ownEngine(id)
+      if (engine) {
+        if (mode === 'interrupt') wakeSessionInterrupt(id)
+        try {
+          await wakeHostRequest('prompt', {
+            sessionId: id,
+            text,
+            cwd: engine.cwd,
+            model: engine.model,
+            effort: engine.effort,
+            permission: sessionPermission(sessions.get(id)),
+          })
+          return { queued: true, commandId: '', waking: false }
+        } catch (err) {
+          return { error: `wake-failed: ${err.message}` }
         }
-        return { queued: true, commandId }
       }
       // The task is not loaded on this computer: start its engine in its own
       // workspace and hand it this prompt.
       const session = sessions.get(id)
       if (!session) return { error: 'no-session' }
-      const started = startWakeEngine(session)
-      if (started.error) return { error: started.error }
+      const wakeError = await wakeSessionPrompt(session, text)
+      if (wakeError) return { error: wakeError }
       waking.add(id)
-      engineSendPrompt(started.engine, text)
       return { queued: true, commandId: '', waking: true }
     },
-    'session.wake'(params) {
+    'session.wake': async params => {
       const id = String(params?.sessionId || '')
       const session = sessions.get(id)
       if (!session) return { error: 'no-session' }
-      if (liveSessions.has(id) || liveRegistry().has(id)) return { live: true, waking: false }
-      const engine = wakeEngines.get(id)
-      if (engine && engine.child.exitCode === null) return { live: true, waking: false }
-      const started = startWakeEngine(session)
+      if (liveSessions.has(id) || externalLive(id)) return { live: true, waking: false }
+      if (ownEngine(id)) return { live: true, waking: false }
+      const started = await startWakeEngine(session)
       if (started.error) return { error: started.error }
       return { live: true, waking: true }
     },
@@ -1221,9 +1257,8 @@ function methods(socket, client) {
     },
     'session.abort'(params) {
       const id = String(params?.sessionId || '')
-      const engine = wakeEngines.get(id)
-      if (!liveSessions.has(id) && engine && engine.child.exitCode === null) {
-        engineInterrupt(engine)
+      if (!liveSessions.has(id) && ownEngine(id)) {
+        wakeSessionInterrupt(id)
         return { queued: true, commandId: '' }
       }
       const live = liveSessions.get(id)
@@ -1272,7 +1307,7 @@ function methods(socket, client) {
       const id = String(params?.sessionId || '')
       const session = sessions.get(id)
       if (!session) return { error: 'no-session' }
-      if (liveSessions.has(id) || wakeEngines.has(id)) return { error: 'session-active' }
+      if (liveSessions.has(id) || ownEngine(id)) return { error: 'session-active' }
       try {
         fs.unlinkSync(session.file)
       } catch (err) {
@@ -1384,183 +1419,179 @@ function createSession(text, cwd, model, permission, effort) {
   return { sessionId: id }
 }
 
-// Tasks the phone wakes stay live: one persistent Claude Code stream-json
-// process per task, fed over stdin and read back from stdout. Claude Desktop's
-// own sessions run the same engine, just with a window in front of it.
-const wakeEngines = new Map() // sessionId -> engine
-let engineSeq = 0
+// Tasks the phone wakes run in a separate host process (wake-host.js): the
+// bridge is restarted by every plugin reload, and an engine it owned would die
+// mid-turn with it. The host keeps them alive; the bridge asks it over a
+// loopback line protocol and mirrors its engines into live state.
+const WAKE_HOST_PORT = Number(process.env.CLAUDE_REMOTE_WAKE_PORT) || 43120
+let wakeHostChild = null
+let wakeHostConnecting = null
 
-function engineWrite(engine, message) {
+function wakeHostRequest(method, params, timeoutMs = 15000) {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(WAKE_HOST_PORT, '127.0.0.1')
+    let settled = false
+    const done = (value, error) => {
+      if (settled) return
+      settled = true
+      try { socket.destroy() } catch {}
+      if (error) reject(error)
+      else resolve(value)
+    }
+    const timer = setTimeout(() => done(null, new Error('wake-host-timeout')), timeoutMs)
+    let buffer = ''
+    socket.setEncoding('utf8')
+    socket.on('connect', () => {
+      socket.write(`${JSON.stringify({ id: 1, method, params })}\n`)
+    })
+    socket.on('data', chunk => {
+      buffer += chunk
+      const index = buffer.indexOf('\n')
+      if (index < 0) return
+      clearTimeout(timer)
+      let reply
+      try { reply = JSON.parse(buffer.slice(0, index)) } catch { return done(null, new Error('wake-host-bad-reply')) }
+      if (reply.ok === false) return done(null, new Error(reply.error || 'wake-host-error'))
+      done(reply.result || {})
+    })
+    socket.on('error', () => { clearTimeout(timer); done(null, new Error('wake-host-unreachable')) })
+  })
+}
+
+function ensureWakeHost() {
+  if (wakeHostConnecting) return wakeHostConnecting
+  wakeHostConnecting = (async () => {
+    try {
+      await wakeHostRequest('list', {}, 2500)
+      return true
+    } catch {}
+    // One host at a time, whatever started it: a bridge restarted while the
+    // host is still coming up must not spawn a second one (the newcomer would
+    // find the port taken and stand aside, losing the race either way).
+    let spawned = false
+    try {
+      spawned = await ensureWakeHostOnce()
+    } catch {}
+    for (let i = 0; i < 40; i++) {
+      await new Promise(resolve => setTimeout(resolve, 250))
+      try {
+        await wakeHostRequest('list', {}, 2000)
+        return true
+      } catch {}
+    }
+    return false
+  })()
+  wakeHostConnecting.finally(() => { wakeHostConnecting = null })
+  return wakeHostConnecting
+}
+
+let wakeHostOnce = null
+function ensureWakeHostOnce() {
+  if (wakeHostOnce) return wakeHostOnce
+  wakeHostOnce = new Promise(resolve => {
+    try {
+      const child = spawn(process.execPath, [path.join(__dirname, 'wake-host.js'), '--detach'], {
+        detached: true,
+        stdio: 'ignore',
+        windowsHide: true,
+        env: { ...process.env, CLAUDE_REMOTE_STATE_DIR: STATE_DIR },
+      })
+      child.on('error', () => resolve(false))
+      child.unref()
+      wakeHostChild = child
+      resolve(true)
+    } catch {
+      resolve(false)
+    }
+  })
+  return wakeHostOnce
+}
+
+function wakeHostEngine(sessionId) {
+  const engine = wakeHostEngines.get(sessionId)
+  return engine && engine.live ? engine : null
+}
+
+async function startWakeEngine(session) {
+  const hostUp = await ensureWakeHost()
+  if (!hostUp) return { error: 'wake-host-unavailable' }
+  const current = wakeHostEngine(session.id)
+  if (current) return { engine: current }
   try {
-    if (engine.child.exitCode === null && engine.child.stdin.writable) {
-      engine.child.stdin.write(`${JSON.stringify(message)}\n`)
+    const result = await wakeHostRequest('wake', {
+      sessionId: session.id,
+      cwd: session.cwd || HOME,
+      model: sessionModel(session),
+      effort: sessionEffort(session),
+      permission: sessionPermission(session),
+    })
+    if (result.engine) wakeHostEngines.set(session.id, result.engine)
+    setSessionExtra(session.id, { phone: true })
+    sessionsDirty = true
+    broadcast({ event: 'session.status', data: { sessionId: session.id, status: 'idle', live: true, waking: waking.has(session.id), currentTool: '' } })
+    return { engine: result.engine || { id: session.id, live: true, status: 'idle' } }
+  } catch (err) {
+    return { error: `wake-failed: ${err.message}` }
+  }
+}
+
+async function wakeSessionPrompt(session, text) {
+  const hostUp = await ensureWakeHost()
+  if (!hostUp) return 'wake-host-unavailable'
+  try {
+    const result = await wakeHostRequest('prompt', {
+      sessionId: session.id,
+      text,
+      cwd: session.cwd || HOME,
+      model: sessionModel(session),
+      effort: sessionEffort(session),
+      permission: sessionPermission(session),
+    })
+    if (result.engine) wakeHostEngines.set(session.id, result.engine)
+    setSessionExtra(session.id, { phone: true })
+    sessionsDirty = true
+    return ''
+  } catch (err) {
+    return `wake-failed: ${err.message}`
+  }
+}
+
+function wakeSessionInterrupt(sessionId) {
+  void wakeHostRequest('abort', { sessionId }).catch(() => {})
+}
+
+// Engines the host reports, mirrored into live state (see liveOf).
+const wakeHostEngines = new Map() // sessionId -> { live, status, currentTool, cwd, model, effort, lastSeen }
+
+async function refreshWakeHostEngines() {
+  try {
+    const result = await wakeHostRequest('list', {}, 3000)
+    const seen = new Set()
+    for (const engine of result.engines || []) {
+      if (!engine || !engine.sessionId) continue
+      seen.add(engine.sessionId)
+      wakeHostEngines.set(engine.sessionId, engine)
+      if (!engine.live) continue
+      const record = sessions.get(engine.sessionId)
+      if (record) {
+        const before = record.messages.length
+        const changed = readNewLines(record)
+        if (changed && record.messages.length > before) {
+          broadcast({ event: 'session.message', data: { sessionId: engine.sessionId, messages: record.messages.slice(before) } })
+        }
+        if (record.updatedSeqs?.size) {
+          const updated = [...record.updatedSeqs].map(seq => record.messages.find(m => m.seq === seq)).filter(Boolean)
+          record.updatedSeqs.clear()
+          if (updated.length) broadcast({ event: 'session.message', data: { sessionId: engine.sessionId, messages: updated } })
+        }
+      }
+    }
+    for (const id of [...wakeHostEngines.keys()]) {
+      if (!seen.has(id)) wakeHostEngines.delete(id)
     }
   } catch {}
 }
 
-function engineSendPrompt(engine, text) {
-  const payload = {
-    type: 'user',
-    message: { role: 'user', content: [{ type: 'text', text }] },
-    parent_tool_use_id: null,
-    session_id: engine.id,
-  }
-  const send = () => {
-    engine.busy = true
-    engine.currentTool = ''
-    engine.lastSeen = Date.now()
-    engineWrite(engine, payload)
-    sessionsDirty = true
-    broadcast({ event: 'session.status', data: { sessionId: engine.id, status: 'working', live: true, currentTool: '' } })
-  }
-  if (engine.ready) send()
-  else engine.queue.push(send)
-}
-
-function engineInterrupt(engine) {
-  engineWrite(engine, { type: 'control_request', request_id: `int-${++engineSeq}`, request: { subtype: 'interrupt' } })
-}
-
-function engineFlush(engine) {
-  if (engine.ready) return
-  engine.ready = true
-  const queued = engine.queue.splice(0)
-  for (const send of queued) send()
-}
-
-function onEngineLine(engine, line) {
-  let msg
-  try { msg = JSON.parse(line) } catch { return }
-  if (!msg || typeof msg !== 'object') return
-  engine.lastSeen = Date.now()
-  if (msg.type === 'control_response') {
-    engineFlush(engine)
-    return
-  }
-  if (msg.type === 'system' && msg.subtype === 'init') {
-    engineFlush(engine)
-    return
-  }
-  if (msg.type === 'assistant') {
-    waking.delete(engine.id)
-    const content = msg.message?.content
-    if (Array.isArray(content)) {
-      for (const block of content) {
-        if (block?.type === 'tool_use' && typeof block.name === 'string' && block.name) engine.currentTool = block.name
-      }
-    }
-    return
-  }
-  if (msg.type === 'user') {
-    // Tool results come back as user rows; the tool has finished.
-    engine.currentTool = ''
-    return
-  }
-  if (msg.type === 'result') {
-    engine.busy = false
-    engine.currentTool = ''
-    engine.lastSeen = Date.now()
-    waking.delete(engine.id)
-    const record = sessions.get(engine.id)
-    if (record) {
-      const before = record.messages.length
-      readNewLines(record)
-      if (record.messages.length > before) {
-        broadcast({ event: 'session.message', data: { sessionId: engine.id, messages: record.messages.slice(before) } })
-      }
-    }
-    sessionsDirty = true
-    broadcast({ event: 'session.status', data: { sessionId: engine.id, status: 'idle', live: true, waking: false, currentTool: '' } })
-  }
-}
-
-function engineExit(engine) {
-  if (wakeEngines.get(engine.id) !== engine) return
-  wakeEngines.delete(engine.id)
-  waking.delete(engine.id)
-  const record = sessions.get(engine.id)
-  if (record) {
-    const before = record.messages.length
-    readNewLines(record)
-    if (record.messages.length > before) {
-      broadcast({ event: 'session.message', data: { sessionId: engine.id, messages: record.messages.slice(before) } })
-    }
-  }
-  sessionsDirty = true
-  broadcast({ event: 'session.status', data: { sessionId: engine.id, status: 'offline', live: false, waking: false, currentTool: '' } })
-}
-
-function startWakeEngine(session) {
-  const current = wakeEngines.get(session.id)
-  if (current && current.child.exitCode === null) return { engine: current }
-  const exe = claudeExecutable()
-  if (!exe) return { error: 'claude-missing' }
-  const model = sessionModel(session)
-  const effort = sessionEffort(session)
-  const permission = sessionPermission(session)
-  const args = ['--print', '--output-format', 'stream-json', '--input-format', 'stream-json', '--verbose', '--resume', session.id]
-  if (model) args.push('--model', model)
-  if (effort) args.push('--effort', effort)
-  if (permission) args.push('--permission-mode', permission)
-  if (permission === 'bypassPermissions') args.push('--allow-dangerously-skip-permissions')
-  let child
-  try {
-    child = spawn(exe, args, {
-      cwd: session.cwd || HOME,
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ...claudeEnv() },
-    })
-  } catch (err) {
-    return { error: `wake-failed: ${err.message}` }
-  }
-  const engine = {
-    id: session.id,
-    child,
-    ready: false,
-    busy: false,
-    queue: [],
-    buffer: '',
-    errors: '',
-    currentTool: '',
-    cwd: session.cwd || HOME,
-    model,
-    effort,
-    lastSeen: Date.now(),
-    startedAt: Date.now(),
-  }
-  wakeEngines.set(session.id, engine)
-  setSessionExtra(session.id, { phone: true })
-  child.stdin.on('error', () => {})
-  child.stdout.setEncoding('utf8')
-  child.stdout.on('data', chunk => {
-    engine.buffer += chunk
-    let index
-    while ((index = engine.buffer.indexOf('\n')) >= 0) {
-      const line = engine.buffer.slice(0, index)
-      engine.buffer = engine.buffer.slice(index + 1)
-      if (line.trim()) onEngineLine(engine, line)
-    }
-  })
-  child.stderr.setEncoding('utf8')
-  child.stderr.on('data', chunk => { engine.errors = (engine.errors + chunk).slice(-2000) })
-  child.on('error', err => { engine.errors = String(err?.message || err) })
-  child.on('exit', () => engineExit(engine))
-  engineWrite(engine, { type: 'control_request', request_id: `init-${++engineSeq}`, request: { subtype: 'initialize', hooks: {} } })
-  sessionsDirty = true
-  broadcast({ event: 'session.status', data: { sessionId: session.id, status: 'idle', live: true, waking: waking.has(session.id), currentTool: '' } })
-  return { engine }
-}
-
-function wakeSession(id, text) {
-  const session = sessions.get(id)
-  if (!session) return 'no-session'
-  const started = startWakeEngine(session)
-  if (started.error) return started.error
-  waking.add(id)
-  engineSendPrompt(started.engine, text)
-  return ''
-}
 
 /// Environment for the CLI that wakes a task. Claude Desktop starts its own
 /// sessions with a provider base URL and key that a bare `claude` run does not
@@ -1718,6 +1749,13 @@ const tcpServer = net.createServer(socket => {
 tcpServer.listen(TCP_PORT, '0.0.0.0', () => {
   console.log(`claude-remote: tcp ${TCP_PORT}, control ${CONTROL_PORT}, code ${pairCode}`)
 })
+// A second bridge (one per Claude Desktop window: every session loads the
+// plugin) must not take the first one's ports down with it: it stands aside.
+tcpServer.on('error', err => {
+  if (err.code !== 'EADDRINUSE') throw err
+  console.error(`claude-remote: tcp ${TCP_PORT} is in use; this bridge stands aside`)
+  setTimeout(() => process.exit(0), 3000)
+})
 
 const udp = require('dgram').createSocket('udp4')
 udp.on('message', (message, remote) => {
@@ -1837,6 +1875,9 @@ const control = http.createServer(async (req, res) => {
         status: 'idle',
         currentTool: '',
       })
+      // The desktop app took this task over: a wake engine of ours would only
+      // write the same transcript behind its back.
+      stopEngine(ownEngine(id))
       return json(res, 200, { ok: true, pairCode, pairUri: pairUri(pairCode) })
     }
     if (req.method === 'POST' && url.pathname === '/live/event') {
@@ -1911,18 +1952,22 @@ const control = http.createServer(async (req, res) => {
 })
 
 control.listen(CONTROL_PORT, '127.0.0.1')
+control.on('error', err => {
+  if (err.code !== 'EADDRINUSE') throw err
+  console.error(`claude-remote: control ${CONTROL_PORT} is in use; this bridge stands aside`)
+  setTimeout(() => process.exit(0), 3000)
+})
 
 // ---------------------------------------------------------------- background
 
 setInterval(() => {
   pruneLive()
-  // Woken engines live as long as the desktop app's warm sessions do: an idle
-  // one is let go after half an hour.
-  for (const engine of [...wakeEngines.values()]) {
-    if (!engine.busy && Date.now() - engine.lastSeen > 30 * 60 * 1000) {
-      try { engine.child.kill() } catch {}
-    }
-  }
+  // The wake host's engines (and what they are doing) mirrored into live
+  // state, with their transcripts tailed the same way. The host is (re)started
+  // here too: it is a separate process, so a bridge restart need not lose it,
+  // and a host that went away comes back with the next tick.
+  void ensureWakeHost()
+  void refreshWakeHostEngines()
   // Tail the transcripts of live sessions so the phone sees new turns stream in.
   for (const [id, live] of liveSessions) {
     const session = sessions.get(id)

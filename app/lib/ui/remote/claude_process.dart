@@ -1,8 +1,11 @@
-// One turn's work, the way Claude Desktop shows it: a titled, timed summary
-// row that opens into the steps it took (each tool call in the person's own
-// words, from the tool's `description` or a verb + file name), and each step
-// opens into what it ran and returned.
+// One turn's work, the way Claude Desktop shows it: the plan the turn is
+// working through (each step's own state), then a titled, timed summary row
+// that opens into the steps it took — each in the person's own words, from the
+// tool's `description` or a verb plus the file / command it touched — and each
+// step opens into what it ran and returned. The turn still running keeps its
+// clock ticking.
 
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:dsh_client/dsh_client.dart';
@@ -15,33 +18,91 @@ import '../theme/theme.dart';
 const _claudeAccent = Color(0xFFD97757);
 
 class ClaudeTurnProcess extends StatefulWidget {
-  const ClaudeTurnProcess({super.key, required this.row});
+  const ClaudeTurnProcess({super.key, required this.row, this.live = false});
 
   final TurnProcessRow row;
+
+  /// The turn is still running on the computer.
+  final bool live;
 
   @override
   State<ClaudeTurnProcess> createState() => _ClaudeTurnProcessState();
 }
 
 class _ClaudeTurnProcessState extends State<ClaudeTurnProcess> {
-  bool _open = false;
+  late bool _open = widget.live;
+  Timer? _ticker;
+
+  @override
+  void initState() {
+    super.initState();
+    _syncTicker();
+  }
+
+  @override
+  void didUpdateWidget(ClaudeTurnProcess old) {
+    super.didUpdateWidget(old);
+    if (widget.live && !old.live) _open = true;
+    _syncTicker();
+  }
+
+  void _syncTicker() {
+    if (widget.live && _ticker == null) {
+      _ticker = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) setState(() {});
+      });
+    } else if (!widget.live) {
+      _ticker?.cancel();
+      _ticker = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _ticker?.cancel();
+    super.dispose();
+  }
+
+  Duration get _duration =>
+      widget.live ? DateTime.now().difference(widget.row.trace.start) : (widget.row.trace.duration ?? Duration.zero);
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final dsh = DshColors.of(context);
     final entries = _entries(widget.row);
-    final title = _processTitle(widget.row, entries);
-    final duration = widget.row.trace.duration;
+    final plan = _plan(widget.row);
+    final title = _processTitle(widget.row, entries, plan);
+    final duration = _duration;
     final labelStyle = theme.textTheme.bodyMedium?.copyWith(fontSize: 14, color: theme.colorScheme.onSurface);
+    final showDuration = widget.live || widget.row.trace.duration != null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
       children: [
+        if (plan.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 14, 2),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: theme.colorScheme.onSurface.withValues(alpha: 0.10)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (var i = 0; i < plan.length; i++)
+                    _PlanRow(key: ValueKey('plan-${widget.row.key}-$i'), item: plan[i]),
+                ],
+              ),
+            ),
+          ),
         Semantics(
           button: true,
           expanded: _open,
-          label: duration == null ? title : '$title ${_durationText(duration)}',
+          label: showDuration ? '$title ${_durationText(duration)}' : title,
           excludeSemantics: true,
           onTap: () => setState(() => _open = !_open),
           child: InkWell(
@@ -55,7 +116,7 @@ class _ClaudeTurnProcessState extends State<ClaudeTurnProcess> {
                   Expanded(
                     child: Text(title, maxLines: 1, overflow: TextOverflow.ellipsis, style: labelStyle),
                   ),
-                  if (duration != null) ...[
+                  if (showDuration) ...[
                     const SizedBox(width: 8),
                     Text(
                       _durationText(duration),
@@ -113,6 +174,106 @@ class _ProcessDots extends StatelessWidget {
   }
 }
 
+/// One step of the turn's plan, with its state: done (a tick), being worked on
+/// (a dotted ring), or still to come (an empty circle).
+class _PlanRow extends StatelessWidget {
+  const _PlanRow({super.key, required this.item});
+
+  final _PlanItem item;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final dsh = DshColors.of(context);
+    final done = item.status == 'completed';
+    final active = item.status == 'in_progress';
+    final color = done
+        ? dsh.textTertiary
+        : active
+        ? theme.colorScheme.onSurface
+        : dsh.textTertiary;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 5),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: _PlanMark(done: done, active: active),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              item.content,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                fontSize: 13.5,
+                color: color,
+                decoration: done ? TextDecoration.lineThrough : null,
+                decorationColor: dsh.textTertiary,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _PlanMark extends StatelessWidget {
+  const _PlanMark({required this.done, required this.active});
+
+  final bool done;
+  final bool active;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final dsh = DshColors.of(context);
+    if (done) {
+      return Icon(AppIcons.done, size: 16, color: dsh.textTertiary);
+    }
+    if (active) {
+      return SizedBox.square(
+        dimension: 16,
+        child: CustomPaint(painter: _DottedRingPainter(color: theme.colorScheme.onSurfaceVariant)),
+      );
+    }
+    return Container(
+      width: 15,
+      height: 15,
+      margin: const EdgeInsets.only(top: 0.5),
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        border: Border.all(color: dsh.textTertiary.withValues(alpha: 0.7), width: 1.4),
+      ),
+    );
+  }
+}
+
+class _DottedRingPainter extends CustomPainter {
+  const _DottedRingPainter({required this.color});
+
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()
+      ..color = color
+      ..strokeWidth = 1.6
+      ..strokeCap = StrokeCap.round
+      ..style = PaintingStyle.stroke;
+    final rect = (Offset.zero & size).deflate(1.2);
+    const dots = 10;
+    for (var i = 0; i < dots; i++) {
+      final start = i * (6.2832 / dots);
+      canvas.drawArc(rect, start, 0.22, false, paint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_DottedRingPainter old) => old.color != color;
+}
+
 class _ClaudeStepRow extends StatefulWidget {
   const _ClaudeStepRow({super.key, required this.entry});
 
@@ -132,6 +293,8 @@ class _ClaudeStepRowState extends State<_ClaudeStepRow> {
     final entry = widget.entry;
     final failed = entry.failed;
     final titleColor = failed ? dsh.danger : theme.colorScheme.onSurfaceVariant;
+    final base = theme.textTheme.bodyMedium?.copyWith(fontSize: 13.5, color: titleColor);
+    final mono = AppType.mono(size: 12.5, color: titleColor);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       mainAxisSize: MainAxisSize.min,
@@ -149,11 +312,16 @@ class _ClaudeStepRowState extends State<_ClaudeStepRow> {
               child: Row(
                 children: [
                   Expanded(
-                    child: Text(
-                      entry.title,
+                    child: Text.rich(
+                      TextSpan(
+                        children: [
+                          TextSpan(text: entry.title),
+                          if (entry.target.isNotEmpty) TextSpan(text: ' ${entry.target}', style: mono),
+                        ],
+                      ),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: theme.textTheme.bodyMedium?.copyWith(fontSize: 13.5, color: titleColor),
+                      style: base,
                     ),
                   ),
                   if (entry.detail.isNotEmpty) ...[
@@ -193,14 +361,27 @@ class _ProcessEntry {
   const _ProcessEntry({
     required this.key,
     required this.title,
+    this.target = '',
     required this.detail,
     this.failed = false,
   });
 
   final String key;
+
+  /// The verb ("读取", "编辑") or the words a call named itself with.
   final String title;
+
+  /// The file, command or query it touched, drawn in the mono face.
+  final String target;
   final String detail;
   final bool failed;
+}
+
+class _PlanItem {
+  const _PlanItem(this.content, this.status);
+
+  final String content;
+  final String status; // pending | in_progress | completed
 }
 
 Iterable<ToolChatItem> _toolsIn(TurnProcessRow row) sync* {
@@ -216,7 +397,10 @@ Iterable<ToolChatItem> _toolsIn(TurnProcessRow row) sync* {
   }
 }
 
-bool _isInternalTool(ToolChatItem item) => item.name.startsWith('mcp__ccd_');
+bool _isInternalTool(ToolChatItem item) =>
+    item.name.startsWith('mcp__ccd_') || item.name == 'ToolSearch' || item.name.startsWith('mcp__magpie-memory__');
+
+bool _isPlanTool(ToolChatItem item) => item.name == 'TodoWrite' || item.name == 'todo_write';
 
 List<_ProcessEntry> _entries(TurnProcessRow row) {
   final entries = <_ProcessEntry>[];
@@ -236,10 +420,12 @@ List<_ProcessEntry> _entries(TurnProcessRow row) {
       _ => const <ToolChatItem>[],
     };
     for (final item in items) {
-      if (_isInternalTool(item)) continue;
+      if (_isInternalTool(item) || _isPlanTool(item)) continue;
+      final step = claudeStepTitle(item);
       entries.add(_ProcessEntry(
         key: item.key,
-        title: claudeStepTitle(item),
+        title: step.verb,
+        target: step.target,
         detail: _stepDetail(item),
         failed: item.status == ToolStatus.failed,
       ));
@@ -248,23 +434,56 @@ List<_ProcessEntry> _entries(TurnProcessRow row) {
   return entries;
 }
 
-String _processTitle(TurnProcessRow row, List<_ProcessEntry> entries) {
+/// The turn's plan, from its last plan update (`update_plan` on this computer,
+/// or Claude Code's own TodoWrite): each step and where it stands.
+List<_PlanItem> _plan(TurnProcessRow row) {
+  List<_PlanItem>? latest;
+  void consider(ToolChatItem item) {
+    final args = _decodeArguments(item.arguments);
+    if (args == null) return;
+    final raw = args['items'] ?? args['todos'];
+    if (raw is! List) return;
+    final items = <_PlanItem>[];
+    for (final entry in raw) {
+      if (entry is! Map) continue;
+      final content = entry['content'] ?? entry['activeForm'];
+      if (content is! String || content.trim().isEmpty) continue;
+      final status = entry['status'];
+      items.add(_PlanItem(content.trim(), status is String ? status : 'pending'));
+    }
+    if (items.isNotEmpty) latest = items;
+  }
+
+  for (final item in _toolsIn(row)) {
+    if (_isPlanTool(item)) consider(item);
+  }
+  for (final item in _toolsIn(row)) {
+    if (item.name == 'mcp__ccd_turn__update_plan') consider(item);
+  }
+  return latest ?? const [];
+}
+
+String _processTitle(TurnProcessRow row, List<_ProcessEntry> entries, List<_PlanItem> plan) {
   // The last step that named itself in words (`description` on a terminal
   // call) is what the desktop puts in its header; otherwise the last step.
   String? described;
   for (final item in _toolsIn(row)) {
-    if (_isInternalTool(item)) continue;
+    if (_isInternalTool(item) || _isPlanTool(item)) continue;
     final description = _decodeArguments(item.arguments)?['description'];
     if (description is String && description.trim().isNotEmpty) described = description.trim();
   }
   if (described != null && described.isNotEmpty) return described;
-  if (entries.isNotEmpty) return entries.last.title;
+  if (entries.isNotEmpty) {
+    final last = entries.last;
+    return last.target.isEmpty ? last.title : '${last.title} ${last.target}';
+  }
+  if (plan.isNotEmpty) return '制定计划';
   return '处理过程';
 }
 
 /// A step's title, in the words the desktop shows: the call's own description
 /// when it has one, else a verb and the file / command / query it touched.
-String claudeStepTitle(ToolChatItem item) {
+({String verb, String target}) claudeStepTitle(ToolChatItem item) {
   final args = _decodeArguments(item.arguments);
   String basename(String key) {
     final value = args?[key];
@@ -280,42 +499,42 @@ String claudeStepTitle(ToolChatItem item) {
   switch (item.name) {
     case 'Read' || 'read' || 'read_image':
       final name = basename('file_path');
-      return name.isEmpty ? '读取文件' : '读取 $name';
+      return (verb: '读取', target: name);
     case 'Write' || 'write':
       final name = basename('file_path');
-      return name.isEmpty ? '写入文件' : '写入 $name';
+      return (verb: '写入', target: name);
     case 'Edit' || 'edit' || 'str_replace_editor' || 'MultiEdit':
       final name = basename('file_path');
-      return name.isEmpty ? '编辑文件' : '编辑 $name';
+      return (verb: '编辑', target: name);
     case 'Bash' || 'bash' || 'PowerShell' || 'powershell':
       final command = text('command');
-      return command.isEmpty ? item.name : command.split('\n').first;
+      return (verb: command.isEmpty ? item.name : command.split('\n').first, target: '');
     case 'Glob' || 'glob':
-      return '查找 ${text('pattern')}'.trim();
+      return (verb: '查找', target: text('pattern'));
     case 'Grep' || 'grep':
-      return '搜索 ${text('pattern')}'.trim();
+      return (verb: '搜索', target: text('pattern'));
     case 'WebSearch' || 'web_search':
-      return '搜索 ${text('query')}'.trim();
+      return (verb: '搜索', target: text('query'));
     case 'WebFetch' || 'web_fetch':
-      return '打开 ${text('url')}'.trim();
+      return (verb: '打开', target: text('url'));
     case 'SendUserFile' || 'send_user_file':
       final caption = text('caption');
-      return caption.isEmpty ? '发送文件' : caption;
+      return (verb: caption.isEmpty ? '发送文件' : caption, target: '');
     case 'TodoWrite' || 'todo_write':
-      return '更新待办';
+      return (verb: '更新待办', target: '');
     case 'Agent' || 'Task':
       final description = text('description');
-      return description.isEmpty ? '子任务' : description;
+      return (verb: description.isEmpty ? '子任务' : description, target: '');
   }
   final description = text('description');
-  if (description.isNotEmpty) return description;
+  if (description.isNotEmpty) return (verb: description, target: '');
   final map = args;
   if (map != null) {
     for (final value in map.values) {
-      if (value is String && value.trim().isNotEmpty) return value.trim().split('\n').first;
+      if (value is String && value.trim().isNotEmpty) return (verb: value.trim().split('\n').first, target: '');
     }
   }
-  return item.name;
+  return (verb: item.name, target: '');
 }
 
 String _stepDetail(ToolChatItem item) {
