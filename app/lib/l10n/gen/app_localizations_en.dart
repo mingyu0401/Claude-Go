@@ -12371,10 +12371,20 @@ class L10nEn extends L10n {
   String get hubTableTintNoneHint => 'Grid lines only, the lightest';
 
   @override
-  String get hubAbout => 'About DSH Go';
+  String get hubAbout => 'About Claude Go';
 
   @override
   String get hubAboutAuthor => 'Original author of DSH Go';
+
+  @override
+  String get hubAboutForkAuthor => 'Claude Go maintainer';
+
+  @override
+  String get hubAboutFork =>
+      'Claude Go adds Claude Desktop connectivity and interaction on top of dsh-Go 1.8.2 — viewing tasks over the LAN, continuing conversations, syncing the model and permission mode, and showing each turn\'s work — released under AGPL-3.0. The upstream project and its author are listed below.';
+
+  @override
+  String get hubAboutUpstream => 'dsh-Go 1.8.2 (upstream)';
 
   @override
   String get hubAboutWebsite => 'Personal website';
@@ -24947,37 +24957,37 @@ class L10nEn extends L10n {
     String _temp0 = intl.Intl.pluralLogic(
       hours,
       locale: localeName,
-      other: 'I’ve kept you company in DSH Go for $hours hours now~',
-      one: 'I’ve kept you company in DSH Go for an hour now~',
-      zero: 'I’ve kept you company in DSH Go for half an hour now~',
+      other: 'I’ve kept you company in Claude Go for $hours hours now~',
+      one: 'I’ve kept you company in Claude Go for an hour now~',
+      zero: 'I’ve kept you company in Claude Go for half an hour now~',
     );
     return '$_temp0';
   }
 
   @override
   String get starPromptBody =>
-      'DSH Go is free and open source. If it’s made your phone a little nicer to use, please give it a Star — it means so much to this little whale!';
+      'Claude Go is free and open source. If it’s made your phone a little nicer to use, please give it a Star — it means so much to this little whale!';
 
   @override
   String get starPromptPlea => 'Pretty please~ It really matters!!';
 
   @override
   String get starPromptBody2 =>
-      'Looks like you like it here! A Star takes a few seconds, helps more people find DSH Go, and keeps this little whale going!';
+      'Looks like you like it here! A Star takes a few seconds, helps more people find Claude Go, and keeps this little whale going!';
 
   @override
   String get starPromptPlea2 => 'Just one star from you~';
 
   @override
   String get starPromptBody3 =>
-      'DSH Go is free, with no ads — Stars are how more people get to see it. If it’s helped you, would you give this little whale a star?';
+      'Claude Go is free, with no ads — Stars are how more people get to see it. If it’s helped you, would you give this little whale a star?';
 
   @override
   String get starPromptPlea3 => 'Waiting here with hopeful eyes~';
 
   @override
   String get starPromptBody4 =>
-      'I’ve been here all along. If DSH Go is something you open every day now, a Star is the best thank-you its author could get.';
+      'I’ve been here all along. If Claude Go is something you open every day now, a Star is the best thank-you its author could get.';
 
   @override
   String get starPromptPlea4 => 'Pretty please, just one tap~';
@@ -24999,14 +25009,14 @@ class L10nEn extends L10n {
   String get starPromptLater => 'Maybe later';
 
   @override
-  String get starSettingsTitle => 'Star DSH Go on GitHub';
+  String get starSettingsTitle => 'Star Claude Go on GitHub';
 
   @override
-  String get starMonthTitle => 'DSH Go is one month old⁠~';
+  String get starMonthTitle => 'Claude Go is one month old⁠~';
 
   @override
   String get starMonthBody =>
-      'In its first month of public beta, DSH Go shipped 20+ releases and loads of new features, and it’s still free and open source. The more Stars, the more people find it — on its one-month birthday, would you give it one?';
+      'In its first month of public beta, Claude Go shipped 20+ releases and loads of new features, and it’s still free and open source. The more Stars, the more people find it — on its one-month birthday, would you give it one?';
 
   @override
   String get starMonthPlea =>

@@ -11720,10 +11720,20 @@ class L10nZh extends L10n {
   String get hubTableTintNoneHint => '只剩网格线，最轻';
 
   @override
-  String get hubAbout => '关于 DSH Go';
+  String get hubAbout => '关于 Claude Go';
 
   @override
   String get hubAboutAuthor => 'DSH Go 原作者';
+
+  @override
+  String get hubAboutForkAuthor => 'Claude Go 维护者';
+
+  @override
+  String get hubAboutFork =>
+      'Claude Go 在 dsh-Go 1.8.2 的基础上添加了 Claude Desktop 连接与交互功能（局域网远程查看任务、继续对话、模型与权限模式同步、工作过程展示），以 AGPL-3.0 协议发布。上游项目与作者见下方。';
+
+  @override
+  String get hubAboutUpstream => 'dsh-Go 1.8.2（上游）';
 
   @override
   String get hubAboutWebsite => '个人网站';
@@ -23669,9 +23679,9 @@ class L10nZh extends L10n {
     String _temp0 = intl.Intl.pluralLogic(
       hours,
       locale: localeName,
-      other: '本鱼已经在 DSH Go 里陪你 $hours 个小时啦⁠~',
-      one: '本鱼已经在 DSH Go 里陪你一个小时啦⁠~',
-      zero: '本鱼已经在 DSH Go 里陪你半个小时啦⁠~',
+      other: '本鱼已经在 Claude Go 里陪你 $hours 个小时啦⁠~',
+      one: '本鱼已经在 Claude Go 里陪你一个小时啦⁠~',
+      zero: '本鱼已经在 Claude Go 里陪你半个小时啦⁠~',
     );
     return '$_temp0';
   }
@@ -23683,19 +23693,19 @@ class L10nZh extends L10n {
   String get starPromptPlea => '拜托你啦~ 这真的很重要！！';
 
   @override
-  String get starPromptBody2 => '看来你挺喜欢这里嘛！点个 Star 只要几秒钟，却能让更多人发现 DSH Go，本鱼也会更有干劲！';
+  String get starPromptBody2 => '看来你挺喜欢这里嘛！点个 Star 只要几秒钟，却能让更多人发现 Claude Go，本鱼也会更有干劲！';
 
   @override
   String get starPromptPlea2 => '就差你这一颗星星啦~';
 
   @override
-  String get starPromptBody3 => 'DSH Go 不收费、没有广告，全靠大家的 Star 让更多人看到。如果它帮到了你，就送本鱼一颗星星吧！';
+  String get starPromptBody3 => 'Claude Go 不收费、没有广告，全靠大家的 Star 让更多人看到。如果它帮到了你，就送本鱼一颗星星吧！';
 
   @override
   String get starPromptPlea3 => '本鱼眼巴巴地等着呢~';
 
   @override
-  String get starPromptBody4 => '这么久了，本鱼一直都在。如果 DSH Go 已经成了你每天都会打开的 App，点个 Star 就是给作者最好的回礼。';
+  String get starPromptBody4 => '这么久了，本鱼一直都在。如果 Claude Go 已经成了你每天都会打开的 App，点个 Star 就是给作者最好的回礼。';
 
   @override
   String get starPromptPlea4 => '求求你啦，就点一下下~';
@@ -23716,13 +23726,13 @@ class L10nZh extends L10n {
   String get starPromptLater => '下次再说';
 
   @override
-  String get starSettingsTitle => '给 DSH Go 点个 star';
+  String get starSettingsTitle => '给 Claude Go 点个 star';
 
   @override
-  String get starMonthTitle => 'DSH Go 满月啦⁠~';
+  String get starMonthTitle => 'Claude Go 满月啦⁠~';
 
   @override
-  String get starMonthBody => '公测一个月，DSH Go 发了 20 多个版本、加了超多新功能，而且一直免费开源。Star 越多，就有越多人能发现它——满月这天，能不能点一颗支持一下？';
+  String get starMonthBody => '公测一个月，Claude Go 发了 20 多个版本、加了超多新功能，而且一直免费开源。Star 越多，就有越多人能发现它——满月这天，能不能点一颗支持一下？';
 
   @override
   String get starMonthPlea => '已经有 3.5 万多位朋友点亮了星星，就差你这一颗啦⁠~ 一起助力 AI 普惠的梦想！';

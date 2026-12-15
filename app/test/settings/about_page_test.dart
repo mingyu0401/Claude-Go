@@ -452,7 +452,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('StarPromptDialog embeds Whale Island preview card and opens 360° stage on tap', (tester) async {
+  testWidgets('StarPromptDialog shows the star keys and opens GitHub', (tester) async {
     AppLocale.use(AppLocale.zhCN);
     tester.view.devicePixelRatio = 1;
     tester.view.physicalSize = const Size(360, 780);
@@ -461,9 +461,6 @@ void main() {
     StarPromptChoice? result;
     await tester.pumpWidget(
       ProviderScope(
-        overrides: [
-          whaleIslandStageBuilderProvider.overrideWithValue((_, _, events) => _ReadyFakeStage(events: events)),
-        ],
         child: MaterialApp(
           theme: withTestFonts(buildLightTheme()),
           locale: AppLocale.zhCN,
@@ -491,20 +488,11 @@ void main() {
     await tester.tap(find.text('open'));
     await tester.pumpAndSettle();
 
-    expect(find.byKey(const ValueKey('star-whale-island-preview')), findsOneWidget);
-    expect(find.byKey(const ValueKey('star-whale-island-preview-btn')), findsOneWidget);
-    expect(find.text('点亮 Star，领走你的全球唯一 3D 小屋'), findsOneWidget);
-    expect(find.text('先逛 3D 小屋'), findsOneWidget);
-
-    // Tapping the invite preview card opens the 360° stage above the dialog.
-    await tester.tap(find.byKey(const ValueKey('star-whale-island-preview')));
-    await tester.pumpAndSettle();
-    expect(find.byKey(const ValueKey('whale-island-stage-sheet')), findsOneWidget);
-
-    // Closing the stage returns to the StarPromptDialog intact.
-    await tester.tap(find.byKey(const ValueKey('whale-island-stage-close')));
-    await tester.pumpAndSettle();
+    expect(find.text('本鱼已经在 Claude Go 里陪你半个小时啦~'), findsOneWidget);
     expect(find.byKey(const ValueKey('star-go')), findsOneWidget);
+    expect(find.byKey(const ValueKey('star-done')), findsOneWidget);
+    expect(find.byKey(const ValueKey('star-later')), findsOneWidget);
+    expect(find.byKey(const ValueKey('star-whale-island-preview')), findsNothing);
 
     await tester.tap(find.byKey(const ValueKey('star-go')));
     await tester.pumpAndSettle();

@@ -1,5 +1,6 @@
-// About DSH Go: app information, the original author and personal profiles,
-// then the brand mark, slogan and unofficial-app disclaimer.
+// About Claude Go: app information, what this fork adds on top of dsh-Go and
+// its licence, then the maintainer, the upstream project and its author, and
+// finally the brand mark, slogan and disclaimer.
 
 import 'dart:async';
 
@@ -21,7 +22,6 @@ import '../theme/theme.dart';
 import '../update/update_tiles.dart';
 import 'easter_egg_sheet.dart';
 import 'settings_widgets.dart';
-import 'stargazer_plaque.dart';
 
 /// The installed version as the app shows it: `0.9.6 (10271234)`.
 String installedVersionLabel(WidgetRef ref) {
@@ -42,7 +42,6 @@ class AboutPage extends ConsumerWidget {
     return AppPage.list(
       title: l10n.hubAbout,
       children: [
-        const StargazerPlaqueCard(),
         SettingsSection(
           children: [
             SettingsTile(
@@ -70,9 +69,22 @@ class AboutPage extends ConsumerWidget {
           ],
         ),
         SettingsSection(
-          title: l10n.hubAboutAuthor,
+          title: l10n.hubAboutForkAuthor,
           children: [
             const _AuthorKnockTile(),
+            _authorLink(context, ref, 'about-fork-author-github', l10n.hubAboutGithub, '@${AppInfo.forkAuthor}', AppInfo.forkGithubUrl),
+          ],
+        ),
+        SettingsSection(
+          title: l10n.hubAboutAuthor,
+          children: [
+            SettingsTile(
+              key: const ValueKey('about-upstream'),
+              title: l10n.hubAboutUpstream,
+              subtitle: AppInfo.upstreamRepo,
+              trailing: Icon(AppIcons.openExternal, size: 18, color: colors.textTertiary),
+              onTap: () => unawaited(_openAuthorLink(context, ref, Uri.parse(AppInfo.upstreamRepoUrl))),
+            ),
             _authorLink(
               context,
               ref,
@@ -111,6 +123,12 @@ class AboutPage extends ConsumerWidget {
                 AppInfo.slogan,
                 textAlign: TextAlign.center,
                 style: theme.textTheme.labelSmall?.copyWith(color: colors.textTertiary),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                l10n.hubAboutFork,
+                textAlign: TextAlign.center,
+                style: theme.textTheme.labelSmall?.copyWith(color: colors.textTertiary, height: 1.5),
               ),
               const SizedBox(height: 8),
               Text(

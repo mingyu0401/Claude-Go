@@ -41,6 +41,13 @@ abstract final class AppInfo {
   static const upstreamRepo = 'ccch1mneyyy/dsh-go';
   static const upstreamRepoUrl = 'https://github.com/$upstreamRepo';
 
+  /// The upstream release this fork's features were added on top of.
+  static const upstreamVersion = '1.8.2';
+
+  /// This fork's maintainer and where to reach them.
+  static const forkAuthor = 'mingyu0401';
+  static const forkGithubUrl = 'https://github.com/$forkAuthor';
+
   /// The original DSH Go author and their personal profiles, not project pages.
   static const author = 'ccch1mneyyy';
   static const authorWebsiteHost = 'chimneys.ai';

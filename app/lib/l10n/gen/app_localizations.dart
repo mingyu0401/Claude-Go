@@ -21747,7 +21747,7 @@ abstract class L10n {
   /// No description provided for @hubAbout.
   ///
   /// In zh, this message translates to:
-  /// **'关于 DSH Go'**
+  /// **'关于 Claude Go'**
   String get hubAbout;
 
   /// No description provided for @hubAboutAuthor.
@@ -21755,6 +21755,24 @@ abstract class L10n {
   /// In zh, this message translates to:
   /// **'DSH Go 原作者'**
   String get hubAboutAuthor;
+
+  /// No description provided for @hubAboutForkAuthor.
+  ///
+  /// In zh, this message translates to:
+  /// **'Claude Go 维护者'**
+  String get hubAboutForkAuthor;
+
+  /// No description provided for @hubAboutFork.
+  ///
+  /// In zh, this message translates to:
+  /// **'Claude Go 在 dsh-Go 1.8.2 的基础上添加了 Claude Desktop 连接与交互功能（局域网远程查看任务、继续对话、模型与权限模式同步、工作过程展示），以 AGPL-3.0 协议发布。上游项目与作者见下方。'**
+  String get hubAboutFork;
+
+  /// No description provided for @hubAboutUpstream.
+  ///
+  /// In zh, this message translates to:
+  /// **'dsh-Go 1.8.2（上游）'**
+  String get hubAboutUpstream;
 
   /// No description provided for @hubAboutWebsite.
   ///
@@ -43509,7 +43527,7 @@ abstract class L10n {
   /// The star prompt's first line. hours is the whole hours of use so far, rounded down; 0 is half an hour (the first ask comes after 30 minutes). The word joiner keeps the ~ on the line of the word before it.
   ///
   /// In zh, this message translates to:
-  /// **'{hours, plural, =0{本鱼已经在 DSH Go 里陪你半个小时啦⁠~} =1{本鱼已经在 DSH Go 里陪你一个小时啦⁠~} other{本鱼已经在 DSH Go 里陪你 {hours} 个小时啦⁠~}}'**
+  /// **'{hours, plural, =0{本鱼已经在 Claude Go 里陪你半个小时啦⁠~} =1{本鱼已经在 Claude Go 里陪你一个小时啦⁠~} other{本鱼已经在 Claude Go 里陪你 {hours} 个小时啦⁠~}}'**
   String starPromptTitle(int hours);
 
   /// No description provided for @starPromptBody.
@@ -43527,7 +43545,7 @@ abstract class L10n {
   /// The star prompt's second ask (2 hours of use, after 下次再说), in place of starPromptBody.
   ///
   /// In zh, this message translates to:
-  /// **'看来你挺喜欢这里嘛！点个 Star 只要几秒钟，却能让更多人发现 DSH Go，本鱼也会更有干劲！'**
+  /// **'看来你挺喜欢这里嘛！点个 Star 只要几秒钟，却能让更多人发现 Claude Go，本鱼也会更有干劲！'**
   String get starPromptBody2;
 
   /// No description provided for @starPromptPlea2.
@@ -43539,7 +43557,7 @@ abstract class L10n {
   /// The third ask (5 hours).
   ///
   /// In zh, this message translates to:
-  /// **'DSH Go 不收费、没有广告，全靠大家的 Star 让更多人看到。如果它帮到了你，就送本鱼一颗星星吧！'**
+  /// **'Claude Go 不收费、没有广告，全靠大家的 Star 让更多人看到。如果它帮到了你，就送本鱼一颗星星吧！'**
   String get starPromptBody3;
 
   /// No description provided for @starPromptPlea3.
@@ -43551,7 +43569,7 @@ abstract class L10n {
   /// The fourth ask (10 hours).
   ///
   /// In zh, this message translates to:
-  /// **'这么久了，本鱼一直都在。如果 DSH Go 已经成了你每天都会打开的 App，点个 Star 就是给作者最好的回礼。'**
+  /// **'这么久了，本鱼一直都在。如果 Claude Go 已经成了你每天都会打开的 App，点个 Star 就是给作者最好的回礼。'**
   String get starPromptBody4;
 
   /// No description provided for @starPromptPlea4.
@@ -43593,19 +43611,19 @@ abstract class L10n {
   /// No description provided for @starSettingsTitle.
   ///
   /// In zh, this message translates to:
-  /// **'给 DSH Go 点个 star'**
+  /// **'给 Claude Go 点个 star'**
   String get starSettingsTitle;
 
   /// The one-month anniversary ask's title (shown once to everyone, the public beta's first month). The word joiner keeps the ~ with the word before it.
   ///
   /// In zh, this message translates to:
-  /// **'DSH Go 满月啦⁠~'**
+  /// **'Claude Go 满月啦⁠~'**
   String get starMonthTitle;
 
   /// No description provided for @starMonthBody.
   ///
   /// In zh, this message translates to:
-  /// **'公测一个月，DSH Go 发了 20 多个版本、加了超多新功能，而且一直免费开源。Star 越多，就有越多人能发现它——满月这天，能不能点一颗支持一下？'**
+  /// **'公测一个月，Claude Go 发了 20 多个版本、加了超多新功能，而且一直免费开源。Star 越多，就有越多人能发现它——满月这天，能不能点一颗支持一下？'**
   String get starMonthBody;
 
   /// No description provided for @starMonthPlea.

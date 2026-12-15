@@ -1,13 +1,19 @@
 // Pictures a Claude task's messages carry. The transcript only refers to them
 // (a path on the computer, or a URL), so the phone reads the bytes through the
-// bridge and draws the image — never the path as text.
+// bridge and draws the image — never the path as text. Tapping one opens the
+// same full-screen viewer the chat's own pictures use (pinch, pan, save,
+// share); long-press opens save/share directly.
 
 import 'dart:async';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 
+import '../../media/gallery.dart' show imageProviderBytes;
 import '../../remote/claude/claude_remote_client.dart';
+import '../chat/widgets/attachments.dart' show openAttachmentGallery;
+import '../chat/widgets/image_actions.dart' show showImageActions;
+import '../chat/widgets/image_gallery.dart' show ViewerImage;
 import '../common/pressable.dart';
 import '../theme/theme.dart';
 
@@ -21,7 +27,8 @@ Future<Uint8List?> claudeImageBytes(ClaudeRemoteClient client, String sessionId,
 }
 
 /// The images of one message, right-aligned above its bubble like the chat's
-/// own sent pictures: one large at its own aspect, several as a grid.
+/// own sent pictures: one large at its own aspect, several as a grid. A tap
+/// opens them full screen.
 class ClaudeMessageImages extends StatelessWidget {
   const ClaudeMessageImages({
     super.key,
@@ -43,12 +50,15 @@ class ClaudeMessageImages extends StatelessWidget {
       spacing: 4,
       runSpacing: 4,
       children: [
-        for (final image in images)
+        for (var i = 0; i < images.length; i++)
           _ClaudeImage(
             client: client,
             sessionId: sessionId,
-            image: image,
+            image: images[i],
             size: single ? null : const Size.square(88),
+            heroTag: ('claude-image', sessionId, images[i].path, images[i].url),
+            gallery: images,
+            index: i,
           ),
       ],
     );
@@ -58,11 +68,22 @@ class ClaudeMessageImages extends StatelessWidget {
 const _singleMax = 208.0;
 
 class _ClaudeImage extends StatefulWidget {
-  const _ClaudeImage({required this.client, required this.sessionId, required this.image, this.size});
+  const _ClaudeImage({
+    required this.client,
+    required this.sessionId,
+    required this.image,
+    required this.heroTag,
+    required this.gallery,
+    required this.index,
+    this.size,
+  });
 
   final ClaudeRemoteClient client;
   final String sessionId;
   final ClaudeRemoteImage image;
+  final Object heroTag;
+  final List<ClaudeRemoteImage> gallery;
+  final int index;
   final Size? size;
 
   @override
@@ -84,6 +105,57 @@ class _ClaudeImageState extends State<_ClaudeImage> {
     if (old.image.path != widget.image.path || old.sessionId != widget.sessionId) _bytes = _load();
   }
 
+  /// The full-resolution picture for the viewer: the bytes read through the
+  /// bridge, or the URL the transcript already pointed at.
+  Future<ImageProvider> _full() async {
+    final image = widget.image;
+    if (image.path.isEmpty && image.url.isNotEmpty) return NetworkImage(image.url);
+    final bytes = await claudeImageBytes(widget.client, widget.sessionId, image.path);
+    if (bytes == null || bytes.isEmpty) throw StateError('image-missing');
+    return MemoryImage(bytes);
+  }
+
+  void _open() {
+    final images = [
+      for (var i = 0; i < widget.gallery.length; i++)
+        ViewerImage.lazy(
+          name: _name(widget.gallery[i]),
+          load: () async {
+            final image = widget.gallery[i];
+            if (image.path.isEmpty && image.url.isNotEmpty) return NetworkImage(image.url);
+            final bytes = await claudeImageBytes(widget.client, widget.sessionId, image.path);
+            if (bytes == null || bytes.isEmpty) throw StateError('image-missing');
+            return MemoryImage(bytes);
+          },
+          heroTag: i == widget.index ? widget.heroTag : null,
+        ),
+    ];
+    unawaited(openAttachmentGallery(context, images, initialPage: widget.index));
+  }
+
+  static String _name(ClaudeRemoteImage image) {
+    final path = image.path;
+    if (path.isEmpty) return '';
+    final name = path.split(RegExp(r'[\\/]')).last;
+    return name;
+  }
+
+  Future<void> _menu() async {
+    final ImageProvider image;
+    try {
+      image = await _full();
+    } catch (_) {
+      return;
+    }
+    if (!mounted) return;
+    await showImageActions(
+      context,
+      image: image,
+      load: () => imageProviderBytes(image),
+      name: _name(widget.image).isEmpty ? null : _name(widget.image),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final placeholder = Theme.of(context).colorScheme.onSurface.withValues(alpha: 0.06);
@@ -94,10 +166,23 @@ class _ClaudeImageState extends State<_ClaudeImage> {
             child: child,
           )
         : SizedBox.fromSize(size: size, child: child);
+    final radius = BorderRadius.circular(AppShape.md);
+    Widget tappable(Widget picture) => Semantics(
+      image: true,
+      label: '图片',
+      child: Pressable(
+        behavior: HitTestBehavior.translucent,
+        child: GestureDetector(
+          onTap: _open,
+          onLongPress: () => unawaited(_menu()),
+          child: ClipRRect(borderRadius: radius, child: box(picture)),
+        ),
+      ),
+    );
     if (widget.image.path.isEmpty && widget.image.url.isNotEmpty) {
-      return ClipRRect(
-        borderRadius: BorderRadius.circular(AppShape.md),
-        child: box(Image.network(widget.image.url, fit: size == null ? BoxFit.contain : BoxFit.cover)),
+      return Hero(
+        tag: widget.heroTag,
+        child: tappable(Image.network(widget.image.url, fit: size == null ? BoxFit.contain : BoxFit.cover)),
       );
     }
     return FutureBuilder<Uint8List?>(
@@ -106,7 +191,7 @@ class _ClaudeImageState extends State<_ClaudeImage> {
         final bytes = snapshot.data;
         if (bytes == null || bytes.isEmpty) {
           return ClipRRect(
-            borderRadius: BorderRadius.circular(AppShape.md),
+            borderRadius: radius,
             child: box(
               ColoredBox(
                 color: placeholder,
@@ -116,15 +201,10 @@ class _ClaudeImageState extends State<_ClaudeImage> {
           );
         }
         final image = MemoryImage(bytes);
-        return Semantics(
-          image: true,
-          label: '图片',
-          child: Pressable(
-            behavior: HitTestBehavior.translucent,
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(AppShape.md),
-              child: box(Image(image: image, fit: size == null ? BoxFit.contain : BoxFit.cover, gaplessPlayback: true)),
-            ),
+        return Hero(
+          tag: widget.heroTag,
+          child: tappable(
+            Image(image: image, fit: size == null ? BoxFit.contain : BoxFit.cover, gaplessPlayback: true),
           ),
         );
       },
