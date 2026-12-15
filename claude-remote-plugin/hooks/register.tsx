@@ -196,6 +196,58 @@ async function askPhone($: Engine, state: Active, e: any): Promise<string | null
   return null
 }
 
+/// 手机新建任务: asks the desktop app to start a session of its own in
+/// [command.cwd] with the phone's words, through the same MCP tools its own
+/// windows use (`ccd_session/start_session`, then the model, effort and
+/// permission the phone picked). The desktop's list shows it immediately; the
+/// bridge learns the CLI id from the desktop's own records.
+async function createTask($: Engine, command: any): Promise<{ localId: string }> {
+  const text = String(command.text || '').trim()
+  if (!text) throw new Error('没有可发送的内容')
+  const title = String(command.title || text).replace(/\s+/g, ' ').slice(0, 60)
+  const cwd = typeof command.cwd === 'string' && command.cwd ? command.cwd : ''
+  const call = async (server: string, tool: string, args: Record<string, unknown>) => {
+    // Positional, as the engine's own client wrapper takes it.
+    const result = await $.mcp.call(server, tool, args)
+    if (result?.isError) {
+      const text = Array.isArray(result.content)
+        ? result.content.map((block: any) => (block && block.type === 'text' ? block.text : '')).join('\n')
+        : ''
+      throw new Error(text || `${tool} failed`)
+    }
+    return Array.isArray(result?.content)
+      ? result.content.map((block: any) => (block && block.type === 'text' ? block.text : '')).join('\n')
+      : ''
+  }
+  const started = await call('ccd_session', 'start_session', {
+    initiation: 'user_asked',
+    title,
+    prompt: text,
+    context: 'fresh',
+    use_worktree: false,
+    ...(cwd ? { cwd } : {}),
+    ...(command.model ? { model: command.model } : {}),
+  })
+  // The result names the new session's id ("session_id: <id>" / task_id).
+  const match = /(?:session_id|task_id)[:"\s]+([A-Za-z0-9_-]{6,})/.exec(started)
+  if (!match) throw new Error(`start_session 没有返回会话 id：${started.slice(0, 120)}`)
+  const id = match[1]
+  // The picks that start_session does not take; each is optional, and a
+  // refusal (a model the app will not switch, a mode that needs the person's
+  // approval there) leaves the session on its own defaults.
+  const apply = async (tool: string, args: Record<string, unknown>) => {
+    try {
+      await call('ccd_session_mgmt', tool, { session_id: id, ...args })
+    } catch {}
+  }
+  if (command.effort) await apply('set_session_effort', { effort: command.effort })
+  if (command.permission) await apply('set_session_permission_mode', { mode: command.permission })
+  // start_session only takes a model no stronger than its own; a stronger pick
+  // goes through the app's own switch (it may ask the person there).
+  if (command.model) await apply('set_session_model', { model: command.model })
+  return { localId: id }
+}
+
 async function markError($: Engine, message: string) {
   if (!active) return
   const failed = failedInfo(message)
@@ -246,6 +298,9 @@ export const register: Register = (on, options) => {
           model,
           transcriptPath,
           title: e.session_title || '',
+          // What this plugin build can do for the phone: the bridge asks a
+          // session that can start tasks through the desktop.
+          capabilities: ['create', 'ask'],
         })
         if (result) state.registered = true
       },
@@ -335,12 +390,17 @@ export const register: Register = (on, options) => {
         }
         let ok = true
         let error = ''
+        let created: { localId: string } | null = null
         try {
           if (command.type === 'prompt' && typeof command.text === 'string') {
             await submitPrompt($, command.text)
           } else if (command.type === 'steer' && typeof command.text === 'string') {
             // 插话: delivered into the running turn instead of waiting for it.
             await steerPrompt($, command.text)
+          } else if (command.type === 'create' && typeof command.text === 'string') {
+            // 手机新建任务: the desktop's own new-session path, so its list
+            // shows the task at once (the bridge then reads its CLI id).
+            created = await createTask($, command)
           } else if (command.type === 'abort') {
             if (!state.turnId) throw new Error('没有正在运行的回合')
             await $.turn.abort({ turnId: state.turnId })
@@ -363,10 +423,10 @@ export const register: Register = (on, options) => {
         } catch {}
         // A result that did not reach the bridge is retried once: the bridge
         // keeps the command until it hears back.
-        const posted = await state.post('/live/result', { sessionId, commandId: command.id, ok, error })
+        const posted = await state.post('/live/result', { sessionId, commandId: command.id, ok, error, ...(created ? { created } : {}) })
         if (!posted) {
           await $.clock.sleep(400)
-          await state.post('/live/result', { sessionId, commandId: command.id, ok, error })
+          await state.post('/live/result', { sessionId, commandId: command.id, ok, error, ...(created ? { created } : {}) })
         }
       }
     }))

@@ -500,8 +500,7 @@ function sessionSummary(session) {
     pinned: state.pinned.includes(session.id),
     permission: sessionPermission(session),
     question: session.question && !session.question.answeredAt
-      ? {
-          callId: session.question.callId,
+      ? {          callId: session.question.callId,
           at: session.question.at,          // Answered on the phone by the plugin: the plugin is waiting on it
           // right now. Otherwise the phone may still answer (as the person's
           // next message) when the task is live and no tool result exists.
@@ -567,9 +566,13 @@ function desktopRecords() {
           model: typeof raw?.model === 'string' ? raw.model : '',
           effort: typeof raw?.effort === 'string' ? raw.effort : '',
           focusAt: Number(raw?.lastFocusedAt) || 0,
+          title: typeof raw?.title === 'string' ? raw.title : '',
+          createdAt: Number(raw?.createdAt) || 0,
+          sessionId: typeof raw?.sessionId === 'string' ? raw.sessionId : '',
+          cwd: typeof raw?.cwd === 'string' ? raw.cwd : '',
         }
       } catch {
-        cached = { mtimeMs: stat.mtimeMs, id: '', mode: '', archived: false, model: '', effort: '', focusAt: 0 }
+        cached = { mtimeMs: stat.mtimeMs, id: '', mode: '', archived: false, model: '', effort: '', focusAt: 0, title: '', createdAt: 0, sessionId: '', cwd: '' }
       }
       desktopFileCache.set(file, cached)
     }
@@ -916,7 +919,13 @@ let commandSeq = 0
 // and the ones it is still waiting on.
 const questionAnswers = new Map()
 const questionWaits = new Set() // `${sessionId}|${callId}`
-
+// What a `create` command the phone sent to the desktop came back with, by
+// command id (its result is read once and then dropped).
+const createResults = new Map() // commandId -> { ok, error, created }
+const createWaiting = new Set() // command ids a create is waiting on
+// Sessions whose desktop refused a create recently (not the person's own turn
+// there, or the classifier): not asked again for a while.
+const refusedAt = new Map() // sessionId -> at
 function touchLive(sessionId, patch) {
   const previous = liveSessions.get(sessionId) || {
     status: 'idle',
@@ -936,7 +945,8 @@ function touchLive(sessionId, patch) {
     previous.title !== next.title ||
     previous.model !== next.model ||
     previous.cwd !== next.cwd ||
-    previous.permission !== next.permission
+    previous.permission !== next.permission ||
+    JSON.stringify(previous.capabilities || []) !== JSON.stringify(next.capabilities || [])
   if (changed) {
     sessionsDirty = true
     broadcast({ event: 'session.status', data: { sessionId, ...next } })
@@ -1050,6 +1060,83 @@ function stopEngine(engine) {
   wakeHostEngines.delete(engine.sessionId || engine.id)
   waking.delete(engine.sessionId || engine.id)
   void wakeHostRequest('stop', { sessionId: engine.sessionId || engine.id }).catch(() => {})
+}
+
+/// A task the phone starts while Claude Desktop is open: the desktop's own
+/// new-session path (the plugin asks its `start_session` tool) creates the task
+/// in its list at once, with the model, effort and permission the phone picked.
+/// Resolves once the desktop's record names the new task's CLI id (its live
+/// registration then carries it to the phone).
+async function createViaDesktop(text, cwd, model, effort, permission) {
+  // Sessions whose plugin build can start tasks through the desktop, the
+  // phone's workspace first and idle before busy. The desktop lets a session
+  // start another only when its current turn is the person's own words there
+  // (and the auto-mode classifier may refuse), so each is tried in turn and
+  // the first that answers settles it; a refusal is remembered for a while.
+  const capable = [...liveSessions.entries()].filter(([, live]) => Array.isArray(live.capabilities) && live.capabilities.includes('create'))
+  const sameCwd = ([, live]) => Boolean(cwd) && (live.cwd || '').toLowerCase() === cwd.toLowerCase()
+  const idle = ([, live]) => live.status !== 'working'
+  const fresh = ([id]) => (refusedAt.get(id) || 0) < Date.now() - 5 * 60 * 1000
+  const ordered = [
+    ...capable.filter(entry => sameCwd(entry) && idle(entry) && fresh(entry)),
+    ...capable.filter(entry => !sameCwd(entry) && idle(entry) && fresh(entry)),
+    ...capable.filter(entry => sameCwd(entry) && !idle(entry) && fresh(entry)),
+    ...capable.filter(entry => !sameCwd(entry) && !idle(entry) && fresh(entry)),
+  ]
+  if (!ordered.length) return { error: 'no-desktop' }
+  let lastError = 'no-desktop'
+  for (const [target] of ordered) {
+    const result = await createOnDesktop(target, text, cwd, model, effort, permission, 8000)
+    if (result.sessionId) {
+      refusedAt.delete(target)
+      return result
+    }
+    lastError = result.error || lastError
+    if (result.error === 'create-timeout') break
+    refusedAt.set(target, Date.now())
+  }
+  return { error: lastError }
+}
+
+async function createOnDesktop(target, text, cwd, model, effort, permission, waitMs) {
+  const known = new Set(desktopRecords().keys())
+  const commandId = enqueueCommand(target, { type: 'create', text, cwd, model, effort, permission })
+  createWaiting.add(commandId)
+  // The desktop starts the session in its own time: any answer — success or
+  // the reason it failed — ends the wait.
+  const deadline = Date.now() + waitMs
+  while (Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 250))
+    const result = createResults.get(commandId)
+    if (!result) continue
+    createResults.delete(commandId)
+    if (!result.ok) return { error: `create-failed: ${result.error || 'unknown'}` }
+    const created = result.created && typeof result.created.localId === 'string' ? result.created.localId : ''
+    const record = desktopRecordFor(created, known)
+    if (record) return { sessionId: record.id, viaDesktop: true }
+    if (created) return { sessionId: created, viaDesktop: true }
+    return { error: 'create-failed: no-session-id' }
+  }
+  createWaiting.delete(commandId)
+  cancelCommand(target, commandId)
+  return { error: 'create-timeout' }
+}
+
+/// The desktop record of a session the desktop just started: its local id (as
+/// start_session named it) or the record that appeared since [known].
+function desktopRecordFor(localId, known) {
+  desktopRecordsCache = { at: 0, records: new Map() }
+  desktopFileCache.clear()
+  const records = desktopRecords()
+  if (localId) {
+    for (const record of records.values()) {
+      if (record.sessionId === localId || record.id === localId) return record
+    }
+  }
+  for (const record of records.values()) {
+    if (!known.has(record.id)) return record
+  }
+  return null
 }
 
 function enqueueCommand(sessionId, command) {
@@ -1273,7 +1360,7 @@ function methods(socket, client) {
         truncated,
       }
     },
-    'session.create'(params) {
+    'session.create': async params => {
       const text = String(params?.text || '').trim()
       if (!text) return { error: 'empty' }
       const files = Array.isArray(params?.files) ? params.files : []
@@ -1281,7 +1368,17 @@ function methods(socket, client) {
       const paths = files.map(file => saveUpload('new', file)).filter(Boolean)
       const notes = paths.map(filePath => `[附件：${filePath}]`).join('\n')
       const body = notes ? `${text}\n\n${notes}` : text
-      return createSession(body, cwd, String(params?.model || ''), String(params?.permission || ''), String(params?.effort || ''))
+      const model = String(params?.model || '')
+      const permission = String(params?.permission || '')
+      const effort = String(params?.effort || '')
+      // With Claude Desktop open, the task is started by the desktop itself
+      // (its own start_session), so the computer's list shows it at once and
+      // its model / effort / permission are the ones the phone picked.
+      const viaDesktop = await createViaDesktop(body, cwd, model, effort, permission)
+      if (viaDesktop.sessionId) return viaDesktop
+      // The desktop could not (no window for this workspace, a refusal): a
+      // plain CLI task, recorded in the desktop's list by hand.
+      return createSession(body, cwd, model, permission, effort)
     },
     'session.prompt': async params => {
       const id = String(params?.sessionId || '')
@@ -2139,6 +2236,7 @@ const control = http.createServer(async (req, res) => {
         title: body.title || '',
         status: 'idle',
         currentTool: '',
+        capabilities: Array.isArray(body.capabilities) ? body.capabilities.filter(item => typeof item === 'string') : [],
       })
       // The desktop app took this task over: a wake engine of ours would only
       // write the same transcript behind its back.
@@ -2236,8 +2334,15 @@ const control = http.createServer(async (req, res) => {
           ok: body.ok !== false,
           error: typeof body.error === 'string' ? body.error : '',
           at: Date.now(),
+          created: body.created && typeof body.created === 'object' ? body.created : null,
         }
         commandResults.set(body.sessionId, result)
+        // A create command's answer, whatever it is: the wait on session.create
+        // ends here (a failure carries the reason).
+        if (body.commandId && createWaiting.has(String(body.commandId))) {
+          createWaiting.delete(String(body.commandId))
+          createResults.set(String(body.commandId), { ok: result.ok, error: result.error, created: body.created })
+        }
         if (body.commandId) commandAnswered(body.sessionId, body.commandId)
         touchLive(body.sessionId, {})
         // The phone shows a queued prompt until its echo; a command that
