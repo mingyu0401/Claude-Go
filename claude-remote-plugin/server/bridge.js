@@ -503,10 +503,12 @@ function sessionSummary(session) {
       ? {
           callId: session.question.callId,
           at: session.question.at,
-          // Asked on the phone by the plugin: its answer is what unblocks the
-          // call. A question read from the transcript (the desktop window drew
-          // it) has no waiter here.
-          askable: questionWaits.has(`${session.id}|${session.question.callId}`),
+          // Answered on the phone by the plugin: the plugin is waiting on it
+          // right now. Otherwise the phone may still answer (as the person's
+          // next message) when the task is live and no tool result exists.
+          askable:
+            questionWaits.has(`${session.id}|${session.question.callId}`) ||
+            (Boolean(liveOf(session.id)) && !session.messages.some(message => message.role === 'tool' && message.toolUseId === session.question.callId && message.result)),
           questions: Array.isArray(session.question.input?.questions) ? session.question.input.questions : [],
         }
       : null,
@@ -594,11 +596,15 @@ function desktopRecords() {
 
 /// Whether this task is filed away. Tasks the desktop app knows follow its own
 /// archive state; a pick made on the phone wins until the desktop's state
-/// changes later. Tasks that exist only as old transcript files are not the
-/// desktop's tasks at all, so the drawer leaves them out of the computer's list.
+/// changes later. A task that exists only on the phone (no record in the
+/// desktop app) is kept in the archive, so the drawer's main list is exactly
+/// the computer's list.
 function sessionArchived(session) {
   desktopRecords()
   const desktop = desktopArchiveSeen.get(session.id)
+  if (!desktopRecordsCache.records.has(session.id) && !liveSessions.has(session.id) && !waking.has(session.id)) {
+    return true
+  }
   const phoneAt = Number(state.archivedAt[session.id]) || 0
   if (desktop && phoneAt <= desktop.at) return desktop.archived
   return state.archived.includes(session.id)
@@ -621,8 +627,11 @@ function sessionPermission(session) {
   desktopRecords()
   const extras = sessionExtras(session.id)
   const desktop = desktopModeSeen.get(session.id)
-  if (liveSessions.has(session.id)) {
-    return desktop?.mode || session.permission || extras.permission || 'default'
+  // Running on the computer right now: the window's own mode is the truth.
+  // Otherwise a pick made on the phone (with a time) wins over what the
+  // transcript last recorded, so the pill shows what the next wake will use.
+  if (liveOf(session.id)) {
+    return desktop?.mode || extras.permission || session.permission || 'default'
   }
   let mode = 'default'
   let at = 0
@@ -1338,22 +1347,24 @@ function methods(socket, client) {
     },
     'session.wake': async params => {
       const id = String(params?.sessionId || '')
-      const session = sessions.get(id)
+      // A task the phone just started has no transcript to read yet: wake it
+      // by its working directory instead of failing with no-session.
+      const session = sessions.get(id) || (params?.cwd ? emptySession(id, '') : null)
       if (!session) return { error: 'no-session' }
+      if (!session.cwd && params?.cwd) session.cwd = String(params.cwd)
       if (liveSessions.has(id) || externalLive(id)) return { live: true, waking: false }
       if (ownEngine(id)) return { live: true, waking: false }
       const started = await startWakeEngine(session)
       if (started.error) return { error: started.error }
       return { live: true, waking: true }
     },
-    'session.answer'(params) {
+    'session.answer': async params => {
       // The phone picked options on a question the plugin parked for it: the
       // result goes back in the shape Claude Code writes itself, and the
       // plugin hands it to the tool call that is waiting.
       const id = String(params?.sessionId || '')
       const callId = String(params?.callId || '')
       const key = `${id}|${callId}`
-      if (!questionWaits.has(key)) return { error: 'no-question' }
       const questions = Array.isArray(params?.questions) ? params.questions : []
       const lines = []
       for (const entry of questions) {
@@ -1365,9 +1376,34 @@ function methods(socket, client) {
         if (question) lines.push(`"${question}"="${answer}"`)
       }
       if (!lines.length) return { error: 'empty' }
-      const result = `Your questions have been answered: ${lines.join(', ')}. You can now continue with these answers in mind.`
-      questionAnswers.set(key, { result, cancelled: false, at: Date.now() })
-      return { ok: true }
+      if (questionWaits.has(key)) {
+        const result = `Your questions have been answered: ${lines.join(', ')}. You can now continue with these answers in mind.`
+        questionAnswers.set(key, { result, cancelled: false, at: Date.now() })
+        return { ok: true }
+      }
+      // No plugin is waiting (the desktop window drew its own dialog, or an
+      // older plugin is loaded): the answer goes in as the person's next
+      // message — Claude Code settles a pending question with that message.
+      const session = sessions.get(id)
+      if (!session) return { error: 'no-session' }
+      const text = `回答提问：${lines.map(line => line.replace(/^"|"$/g, '')).join('；')}`
+      if (externalLive(id)) {
+        const commandId = enqueueCommand(id, { type: 'prompt', text })
+        return { ok: true, commandId }
+      }
+      if (liveSessions.has(id)) {
+        const commandId = enqueueCommand(id, { type: 'prompt', text })
+        return { ok: true, commandId }
+      }
+      if (ownEngine(id)) {
+        try {
+          await wakeHostRequest('prompt', { sessionId: id, text, cwd: session.cwd, model: sessionModel(session), effort: sessionEffort(session), permission: sessionPermission(session) })
+          return { ok: true }
+        } catch (err) {
+          return { error: `wake-failed: ${err.message}` }
+        }
+      }
+      return { error: 'not-live' }
     },
     'session.cancel'(params) {
       const id = String(params?.sessionId || '')
@@ -1470,7 +1506,9 @@ function methods(socket, client) {
       if (live && patch.model) touchLive(id, { model: patch.model })
       sessionsDirty = true
       broadcast({ event: 'sessions.changed', data: { at: Date.now() } })
-      return { ...sessionExtras(id) }
+      // Whether the task is running on the computer right now: the phone says
+      // so only then that a mode pick waits for the next wake.
+      return { ...sessionExtras(id), live: Boolean(liveOf(id)) }
     },
     // ---- a picture the transcript refers to ----
     'media.read'(params) {

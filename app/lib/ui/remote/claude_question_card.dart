@@ -46,7 +46,7 @@ class _ClaudeQuestionCardState extends State<ClaudeQuestionCard> {
     super.dispose();
   }
 
-  bool get _enabled => widget.question.askable && !_sending;
+  bool get _enabled => !_sending;
 
   bool get _complete {
     for (var i = 0; i < widget.question.questions.length; i++) {
@@ -123,7 +123,7 @@ class _ClaudeQuestionCardState extends State<ClaudeQuestionCard> {
                 Padding(
                   padding: const EdgeInsets.only(bottom: 10),
                   child: Text(
-                    '这个提问在电脑的窗口里回答。',
+                    '回答会作为你的下一条消息发给 Claude。',
                     style: theme.textTheme.bodySmall?.copyWith(color: DshColors.of(context).textTertiary),
                   ),
                 ),

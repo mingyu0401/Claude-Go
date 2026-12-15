@@ -758,9 +758,16 @@ class ClaudeRemoteClient {
   }
 
   /// The model, reasoning effort and permission mode the task runs with from
-  /// now on.
-  Future<void> setSessionSettings(String sessionId, {String? model, String? effort, String? permission}) =>
-      call('session.settings', {'sessionId': sessionId, 'model': ?model, 'effort': ?effort, 'permission': ?permission});
+  /// now on. [live] says whether the computer is running it right now.
+  Future<bool> setSessionSettings(String sessionId, {String? model, String? effort, String? permission}) async {
+    final result = await call('session.settings', {
+      'sessionId': sessionId,
+      'model': ?model,
+      'effort': ?effort,
+      'permission': ?permission,
+    });
+    return result['live'] == true;
+  }
 
   /// Starts the task on the computer if it is not live there already.
   Future<void> wake(String sessionId) => call('session.wake', {'sessionId': sessionId});

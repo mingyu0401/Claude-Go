@@ -162,13 +162,13 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
   /// remembers them for the next wake-up too.
   Future<void> _applySettings({String? model, String? effort, String? permission}) async {
     final before = _session;
-    // A task the computer is running follows the desktop's mode; the phone's
-    // pick is saved for the next wake instead of pretending it changed now.
-    final livePermission = permission != null && _session.isLive;
-    if (!livePermission) setState(() => _session = _session.copyWith(model: model, effort: effort, permission: permission));
+    setState(() => _session = _session.copyWith(model: model, effort: effort, permission: permission));
     try {
-      await widget.client.setSessionSettings(widget.session.id, model: model, effort: effort, permission: permission);
-      if (livePermission) _toast('任务正在电脑上运行，权限模式以电脑为准；这里的选择会在下次从手机唤醒时生效。');
+      final live = await widget.client.setSessionSettings(widget.session.id, model: model, effort: effort, permission: permission);
+      if (permission != null) setState(() => _session = _session.copyWith(live: live));
+      // The computer's own mode wins only while it is actually running the
+      // task; otherwise the pick took effect and is what the next wake uses.
+      if (permission != null && live) _toast('任务正在电脑上运行，权限模式以电脑为准；这里的选择会在下次从手机唤醒时生效。');
     } on ClaudeRemoteException catch (error) {
       if (mounted) setState(() => _session = before);
       _toast('设置没有生效（${error.code}）。');
