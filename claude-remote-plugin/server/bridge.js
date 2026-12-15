@@ -1380,8 +1380,7 @@ function methods(socket, client) {
       }
       if (!lines.length) return { error: 'empty' }
       const session = sessions.get(id)
-      if (!session) return { error: 'no-session' }
-      // One answer per question: a second tap (the card may still be on screen
+      if (!session) return { error: 'no-session' }      // One answer per question: a second tap (the card may still be on screen
       // while the first answer travels) must not send the words twice.
       if (session.question && session.question.callId === callId && session.question.answeredAt) {
         return { ok: true, duplicate: true }
@@ -1549,6 +1548,28 @@ function methods(socket, client) {
 
 // ------------------------------------------------------------------- waking
 
+// The bridge runs inside a Claude Desktop session's environment (the plugin
+// starts it): its host sockets, session ids and entrypoint stamps belong to
+// that window. A CLI this bridge starts gets a clean one instead, so its
+// transcript is an ordinary CLI transcript the desktop can list or import.
+const HOST_ONLY_ENV = [
+  'CLAUDE_CODE_HOST_SESSION_ID',
+  'CLAUDE_CODE_MESSAGING_SOCKET',
+  'CLAUDE_CODE_MESSAGING_TOKEN',
+  'CLAUDE_CODE_SESSION_ID',
+  'CLAUDE_CODE_CHILD_SESSION',
+  'CLAUDE_CODE_DIAGNOSTICS_FILE',
+  'CLAUDE_PID',
+  'CLAUDE_CODE_ENTRYPOINT',
+  'CLAUDE_CODE_ENTRYPOINT_ON_REQUESTS',
+]
+
+function cliEnv() {
+  const env = { ...process.env, ...claudeEnv() }
+  for (const key of HOST_ONLY_ENV) delete env[key]
+  return env
+}
+
 /// Starts a task that does not exist yet: the phone's 新对话 names a working
 /// directory and a first message, and the CLI writes the transcript under it
 /// with an id the phone can open right away.
@@ -1567,7 +1588,7 @@ function createSession(text, cwd, model, permission, effort) {
       windowsHide: true,
       detached: true,
       stdio: 'ignore',
-      env: { ...process.env, ...claudeEnv() },
+      env: cliEnv(),
     })
     child.on('error', () => {})
     child.unref()
@@ -1584,7 +1605,83 @@ function createSession(text, cwd, model, permission, effort) {
   waking.add(id)
   sessionsDirty = true
   broadcast({ event: 'session.status', data: { sessionId: id, status: 'working', waking: true } })
+  // The desktop app only lists tasks it has a record for; a task the phone
+  // starts in a workspace the desktop already knows is adopted into its list,
+  // so both ends show the same task.
+  if (dir !== HOME) adoptDesktopRecord(id, dir, text, model, effort, permission)
   return { sessionId: id }
+}
+
+/// Writes the record Claude Desktop keeps for each task, for a task the phone
+/// started (the CLI's own transcript is not enough for the desktop's list).
+function adoptDesktopRecord(id, cwd, text, model, effort, permission) {
+  try {
+    desktopRecords()
+    // Only a workspace the desktop already works in: adopting into a folder it
+    // never opened would put a task in a workspace that does not exist there.
+    let known = false
+    for (const record of desktopRecordsCache.records.values()) {
+      if (record.cwd && record.cwd.toLowerCase() === cwd.toLowerCase()) {
+        known = true
+        break
+      }
+    }
+    if (!known) return
+    const paths = []
+    const walk = dir => {
+      let entries
+      try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
+      for (const entry of entries) {
+        const full = path.join(dir, entry.name)
+        if (entry.isDirectory()) walk(full)
+        else if (entry.isFile() && entry.name.startsWith('local_') && entry.name.endsWith('.json')) paths.push(full)
+      }
+    }
+    walk(DESKTOP_SESSIONS_DIR)
+    if (!paths.length) return
+    // Same store as the workspace's newest record (the desktop's own layout).
+    let templatePath = null
+    let templateAt = 0
+    for (const file of paths) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+        if (raw?.cwd && raw.cwd.toLowerCase() === cwd.toLowerCase() && (Number(raw.lastActivityAt) || 0) > templateAt) {
+          templateAt = Number(raw.lastActivityAt) || 0
+          templatePath = file
+        }
+      } catch {}
+    }
+    if (!templatePath) return
+    const template = JSON.parse(fs.readFileSync(templatePath, 'utf8'))
+    const now = Date.now()
+    const record = {
+      ...template,
+      sessionId: `local_${crypto.randomUUID()}`,
+      cliSessionId: id,
+      cwd,
+      originCwd: cwd,
+      createdAt: now,
+      lastFocusedAt: 0,
+      lastActivityAt: now,
+      lastTurnEdgeAt: 0,
+      title: String(text || '').replace(/\s+/g, ' ').trim().slice(0, 60) || '新任务',
+      titleSource: 'auto',
+      isArchived: false,
+      completedTurns: 0,
+      postTurnSummary: undefined,
+      postTurnSummaryFor: undefined,
+      turnWrapUp: undefined,
+      lastAssistantUuid: undefined,
+      latestUserFrameAt: now,
+      ...(model ? { model } : {}),
+      ...(effort ? { effort } : {}),
+      ...(permission ? { permissionMode: permission } : {}),
+    }
+    const target = path.join(path.dirname(templatePath), `${record.sessionId}.json`)
+    fs.writeFileSync(target, JSON.stringify(record))
+    desktopRecordsCache = { at: 0, records: new Map() }
+    desktopFileCache.clear()
+  } catch {}
 }
 
 // Tasks the phone wakes run in a separate host process (wake-host.js): the

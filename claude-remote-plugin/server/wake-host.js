@@ -216,6 +216,30 @@ function hasTranscript(id) {
   return false
 }
 
+// The host runs inside a Claude Desktop session's environment (the plugin
+// starts it), so the desktop's own host plumbing is in process.env: sockets,
+// session ids and entrypoint stamps that belong to that window, not to a task
+// this host runs. A detached engine gets a clean CLI environment instead.
+const HOST_ONLY_ENV = [
+  'CLAUDE_CODE_HOST_SESSION_ID',
+  'CLAUDE_CODE_MESSAGING_SOCKET',
+  'CLAUDE_CODE_MESSAGING_TOKEN',
+  'CLAUDE_CODE_SESSION_ID',
+  'CLAUDE_CODE_CHILD_SESSION',
+  'CLAUDE_CODE_DIAGNOSTICS_FILE',
+  'CLAUDE_PID',
+  // The transcript is stamped with this: inherited, the desktop's own recovery
+  // scan would take the task for one of its own and never offer to import it.
+  'CLAUDE_CODE_ENTRYPOINT',
+  'CLAUDE_CODE_ENTRYPOINT_ON_REQUESTS',
+]
+
+function engineEnv() {
+  const env = { ...process.env, ...claudeEnv() }
+  for (const key of HOST_ONLY_ENV) delete env[key]
+  return env
+}
+
 function startEngine(params) {
   const id = String(params?.sessionId || '')
   if (!id) return { error: 'no-session' }
@@ -238,7 +262,7 @@ function startEngine(params) {
       cwd: params?.cwd || HOME,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, ...claudeEnv() },
+      env: engineEnv(),
     })
   } catch (err) {
     return { error: `wake-failed: ${err.message}` }
