@@ -137,6 +137,7 @@ function emptySession(id, file) {
     updatedAt: 0,
     messages: [],
     updatedSeqs: new Set(),
+    lastUsage: null,
     lastUserText: '',
     metaParsedAt: 0,
   }
@@ -353,6 +354,10 @@ function ingestLine(session, line) {
           cacheWrite: Number(usage.cache_creation_input_tokens) || 0,
         }
       : null
+    // Every assistant row carries the context size, thinking and tool_use
+    // rows too: the next text row may be a long way off (or never come after
+    // a compaction), and the phone's context meter reads this.
+    if (counted) session.lastUsage = counted
     if (!Array.isArray(content)) return
     for (const block of content) {
       if (!block || typeof block !== 'object') continue
@@ -396,6 +401,7 @@ function readNewLines(session) {
     session.carry = ''
     session.messages = []
     session.updatedSeqs.clear()
+    session.lastUsage = null
   }
   const length = stat.size - session.offset
   const buffer = Buffer.alloc(length)
@@ -723,7 +729,10 @@ function setSessionExtra(id, patch) {
 function contextUsage(id) {
   const session = sessions.get(id)
   const window = contextWindow()
-  if (!session || !session.messages.length) return { tokens: 0, window }
+  if (!session) return { tokens: 0, window }
+  const latest = session.lastUsage
+  if (latest) return { tokens: latest.input + latest.cacheRead + latest.cacheWrite, window }
+  if (!session.messages.length) return { tokens: 0, window }
   for (let i = session.messages.length - 1; i >= 0; i--) {
     const usage = session.messages[i].usage
     if (usage) return { tokens: usage.input + usage.cacheRead + usage.cacheWrite, window }
