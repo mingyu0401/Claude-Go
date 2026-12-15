@@ -1,22 +1,25 @@
 // 新对话 for a Claude Desktop computer: the same landing page a DSH host
-// shows (greeting, workspace chip, the suggestion cards, the tip line), with
-// its composer starting a task on the computer instead of opening a DSH
-// conversation.
+// shows (header pill, greeting, workspace chip, the suggestion cards, the tip
+// line), with its composer starting a task on the computer instead of opening
+// a DSH conversation.
 
 import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../l10n/l10n.dart';
 import '../../remote/claude/claude_remote_client.dart';
 import '../../state/claude_live_state.dart';
 import '../../state/hosts_state.dart';
 import '../../state/sessions_state.dart' show currentSessionProvider;
 import '../../state/settings_state.dart';
+import '../chat/chat_header.dart';
 import '../chat/composer.dart';
 import '../chat/empty_state.dart';
 import '../chat/widgets/attachments.dart' show AttachButton;
 import '../common/app_sheet.dart';
+import '../common/status_dot.dart' show StatusTone;
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 import 'claude_session_controls.dart';
@@ -41,15 +44,24 @@ class _ClaudeNewChatViewState extends ConsumerState<ClaudeNewChatView> {
   final _composerGroup = Object();
   ClaudeRemoteCatalog _catalog = const ClaudeRemoteCatalog(models: [], preferred: '', window: 0);
   String _model = '';
+  String _effort = '';
   String _permission = 'default';
 
   /// Where the new task runs; empty lets the bridge use the home directory.
   String _cwd = '';
   bool _sending = false;
 
+  /// A model picked by hand stays through workspace switches.
+  bool _modelPicked = false;
+
   @override
   void initState() {
     super.initState();
+    _cwd = ref.read(claudeNewChatCwdProvider) ?? '';
+    if (_cwd.isEmpty) _cwd = _recentWorkspace();
+    final defaults = _workspaceDefaults(_cwd);
+    _model = defaults.model;
+    _effort = defaults.effort;
     unawaited(_loadCatalog());
   }
 
@@ -60,13 +72,49 @@ class _ClaudeNewChatViewState extends ConsumerState<ClaudeNewChatView> {
     super.dispose();
   }
 
+  List<ClaudeRemoteSession> get _sessions =>
+      ref.read(claudeLiveProvider(widget.host.id)).value?.sessions ?? const <ClaudeRemoteSession>[];
+
+  /// The workspace of the task used most recently, when none was named.
+  String _recentWorkspace() {
+    for (final session in _sessions) {
+      if (session.cwd.trim().isNotEmpty) return session.cwd.trim();
+    }
+    return '';
+  }
+
+  String _catalogId(String model) {
+    if (model.isEmpty || _catalog.modelById(model) != null) return model;
+    final base = model.replaceFirst(RegExp(r'\[1m\]$'), '');
+    return _catalog.modelById(base) != null ? base : model;
+  }
+
+  /// What a new task in [cwd] starts with: that workspace's most recent task's
+  /// model and effort (the computer's default when it has none).
+  ({String model, String effort}) _workspaceDefaults(String cwd) {
+    for (final session in _sessions) {
+      if (cwd.isNotEmpty && session.cwd.trim() != cwd) continue;
+      if (session.model.trim().isEmpty) continue;
+      return (model: _catalogId(session.model), effort: session.effort);
+    }
+    final preferred = _catalog.preferred;
+    final effort = _catalog.effort;
+    return (model: _catalogId(preferred), effort: effort);
+  }
+
+  void _applyWorkspaceDefaults() {
+    final defaults = _workspaceDefaults(_cwd);
+    _model = defaults.model;
+    _effort = defaults.effort;
+  }
+
   Future<void> _loadCatalog() async {
     try {
       final catalog = await widget.client.models();
       if (!mounted) return;
       setState(() {
         _catalog = catalog;
-        if (_model.isEmpty) _model = catalog.preferred;
+        if (!_modelPicked) _applyWorkspaceDefaults();
       });
     } catch (_) {
       // A computer that cannot list models still starts a task on its default.
@@ -82,6 +130,7 @@ class _ClaudeNewChatViewState extends ConsumerState<ClaudeNewChatView> {
         text: text,
         cwd: _cwd,
         model: _model,
+        effort: _effort,
         permission: _permission,
       );
       if (!mounted) return;
@@ -114,12 +163,21 @@ class _ClaudeNewChatViewState extends ConsumerState<ClaudeNewChatView> {
     _focus.requestFocus();
   }
 
+  static String _folderName(String path) {
+    final trimmed = path.replaceFirst(RegExp(r'[\\/]+$'), '');
+    final parts = trimmed.split(RegExp(r'[\\/]')).where((part) => part.isNotEmpty).toList();
+    return parts.isEmpty ? path : parts.last;
+  }
+
+  static bool _sameFolder(String a, String b) =>
+      a.replaceAll('/', '\\').toLowerCase() == b.replaceAll('/', '\\').toLowerCase();
+
   /// 新对话's workspace chip: the folders this computer's tasks already run in,
-  /// plus 未分组 for one started in the home directory.
+  /// plus the current pick. Starts in the workspace 新对话 came from.
   Future<void> _pickWorkspace() async {
-    final live = ref.read(claudeLiveProvider(widget.host.id)).value;
     final folders = <String>{
-      for (final session in live?.sessions ?? const <ClaudeRemoteSession>[])
+      if (_cwd.trim().isNotEmpty) _cwd.trim(),
+      for (final session in _sessions)
         if (session.cwd.trim().isNotEmpty) session.cwd.trim(),
     }.toList()..sort();
     final picked = await showAppSheet<String>(
@@ -148,7 +206,7 @@ class _ClaudeNewChatViewState extends ConsumerState<ClaudeNewChatView> {
                     ListTile(
                       leading: const Icon(AppIcons.folderOpen),
                       title: Text(folder, maxLines: 1, overflow: TextOverflow.ellipsis),
-                      selected: folder == _cwd,
+                      selected: _sameFolder(folder, _cwd),
                       onTap: () => Navigator.pop(sheet, folder),
                     ),
                 ],
@@ -158,100 +216,105 @@ class _ClaudeNewChatViewState extends ConsumerState<ClaudeNewChatView> {
         ),
       ),
     );
-    if (picked != null && mounted) setState(() => _cwd = picked);
+    if (picked == null || !mounted) return;
+    ref.read(claudeNewChatCwdProvider.notifier).set(picked);
+    setState(() {
+      _cwd = picked;
+      if (!_modelPicked) _applyWorkspaceDefaults();
+    });
+  }
+
+  void _pickModel(String model, String effort) {
+    setState(() {
+      _model = model;
+      _effort = effort;
+      _modelPicked = true;
+    });
   }
 
   @override
   Widget build(BuildContext context) {
     final settings = ref.watch(settingsProvider);
     final suggestions = settings.chatSuggestions ? defaultSuggestions : const <ChatSuggestion>[];
+    final workspace = widget.waking
+        ? null
+        : (_cwd.trim().isEmpty ? (widget.host.name ?? 'Claude Desktop') : _folderName(_cwd));
     return AppBackdrop(
-      child: SafeArea(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(4, 4, 12, 4),
-              child: Row(
-                children: [
-                  IconButton(onPressed: () => Scaffold.maybeOf(context)?.openDrawer(), icon: const Icon(AppIcons.menu)),
-                  Expanded(
-                    child: Text(
-                      '新对话',
-                      style: Theme.of(context).textTheme.titleMedium,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  ClaudeModelChip(
-                    model: _model,
-                    catalog: _catalog,
-                    grouped: true,
-                    onSelected: (model) => setState(() => _model = model),
-                  ),
-                ],
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SizedBox(
+            height: ChatHeader.heightOf(context),
+            child: ChatHeader(
+              title: context.l10n.commonNewChat,
+              status: const HeaderStatus(StatusTone.ok, 'LAN 局域网'),
+              detail: hostLabel(HostKind.claude, widget.host.name),
+              onOpenDrawer: () => Scaffold.maybeOf(context)?.openDrawer(),
+              trailing: ClaudeModelChip(
+                model: _model,
+                effort: _effort,
+                catalog: _catalog,
+                grouped: true,
+                onSelected: _pickModel,
               ),
             ),
-            Expanded(
-              child: Align(
-                alignment: const Alignment(0, -0.25),
-                child: SingleChildScrollView(
-                  child: ChatEmptyState(
-                    connected: true,
-                    suggestions: suggestions,
-                    tips: defaultTips(),
-                    onSuggestion: _useSuggestion,
-                    // The folder this computer works in is the workspace the
-                    // task starts in; the chip names it and opens 新对话's own
-                    // picker, which is the drawer's list of workspaces.
-                    workspace: widget.waking ? null : (widget.host.name ?? 'Claude Desktop'),
-                    onWorkspace: _pickWorkspace,
-                    options: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        ClaudePermissionPill(
-                          mode: _permission,
-                          onSelected: (mode) => setState(() => _permission = mode),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            SafeArea(
-              top: false,
-              minimum: const EdgeInsets.only(bottom: 8),
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: AppSpace.floatingWidth),
-                    child: Composer(
-                      controller: _input,
-                      focusNode: _focus,
-                      groupId: _composerGroup,
-                      maxLines: Composer.linesFor(context),
-                      hardwareEnterSends: settings.hardwareEnterSends,
-                      sendSound: false,
-                      connected: true,
-                      running: false,
-                      sessionReady: true,
-                      busy: _sending,
-                      onSend: () => unawaited(_start()),
-                      onStop: () {},
-                      placeholder: '给 Claude 发消息…（在这台电脑上新建任务）',
-                      leading: TextFieldTapRegion(
-                        groupId: _composerGroup,
-                        child: AttachButton(onPressed: () {}),
+          ),
+          Expanded(
+            child: Align(
+              alignment: const Alignment(0, -0.25),
+              child: SingleChildScrollView(
+                child: ChatEmptyState(
+                  connected: true,
+                  suggestions: suggestions,
+                  tips: defaultTips(),
+                  onSuggestion: _useSuggestion,
+                  workspace: workspace,
+                  onWorkspace: _pickWorkspace,
+                  options: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      ClaudePermissionPill(
+                        mode: _permission,
+                        onSelected: (mode) => setState(() => _permission = mode),
                       ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          SafeArea(
+            top: false,
+            minimum: const EdgeInsets.only(bottom: 8),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: AppSpace.floatingWidth),
+                  child: Composer(
+                    controller: _input,
+                    focusNode: _focus,
+                    groupId: _composerGroup,
+                    maxLines: Composer.linesFor(context),
+                    hardwareEnterSends: settings.hardwareEnterSends,
+                    sendSound: false,
+                    connected: true,
+                    running: false,
+                    sessionReady: true,
+                    busy: _sending,
+                    onSend: () => unawaited(_start()),
+                    onStop: () {},
+                    placeholder: '给 Claude 发消息…',
+                    leading: TextFieldTapRegion(
+                      groupId: _composerGroup,
+                      child: AttachButton(onPressed: () {}),
                     ),
                   ),
                 ),
               ),
             ),
-          ],
-        ),
+          ),
+        ],
       ),
     );
   }

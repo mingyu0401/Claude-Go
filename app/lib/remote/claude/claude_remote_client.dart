@@ -78,6 +78,7 @@ class ClaudeRemoteSession {
     required this.cwd,
     required this.model,
     required this.status,
+    this.effort = '',
     required this.live,
     required this.currentTool,
     required this.updatedAt,
@@ -97,6 +98,10 @@ class ClaudeRemoteSession {
   final String project;
   final String cwd;
   final String model;
+
+  /// The reasoning effort this task runs with (`low`, `high`, `max`); empty
+  /// when the computer does not say.
+  final String effort;
   final String status; // working | idle | offline
   final bool live;
   final String currentTool;
@@ -134,6 +139,7 @@ class ClaudeRemoteSession {
     int? updatedAt,
     String? title,
     String? model,
+    String? effort,
     bool? waking,
     bool? archived,
     bool? pinned,
@@ -146,6 +152,7 @@ class ClaudeRemoteSession {
     project: project,
     cwd: cwd,
     model: model ?? this.model,
+    effort: effort ?? this.effort,
     status: status ?? this.status,
     live: live ?? this.live,
     currentTool: currentTool ?? this.currentTool,
@@ -167,6 +174,7 @@ class ClaudeRemoteSession {
     project: raw['project'] as String? ?? '',
     cwd: raw['cwd'] as String? ?? '',
     model: raw['model'] as String? ?? '',
+    effort: raw['effort'] as String? ?? '',
     status: raw['status'] as String? ?? 'offline',
     live: raw['live'] == true,
     currentTool: raw['currentTool'] as String? ?? '',
@@ -250,10 +258,14 @@ class ClaudeRemoteMessage {
 
 /// One model the computer has run, for the header's picker.
 class ClaudeRemoteModel {
-  const ClaudeRemoteModel({required this.id, this.sessions = 0, this.name = ''});
+  const ClaudeRemoteModel({required this.id, this.sessions = 0, this.name = '', this.levels = const []});
 
   final String id;
   final int sessions;
+
+  /// The reasoning efforts the gateway offers for this model (`low`, `high`,
+  /// `max`, ...); empty when the model takes none or the gateway doesn't say.
+  final List<String> levels;
 
   /// The gateway's own wording for the model ("ds4.1f 400K · routing group");
   /// empty when the model is only known from a transcript.
@@ -274,11 +286,21 @@ class ClaudeRemoteModel {
 }
 
 class ClaudeRemoteCatalog {
-  const ClaudeRemoteCatalog({required this.models, required this.preferred, required this.window});
+  const ClaudeRemoteCatalog({required this.models, required this.preferred, this.effort = '', required this.window});
 
   final List<ClaudeRemoteModel> models;
   final String preferred;
+
+  /// The reasoning effort that goes with [preferred] on this computer.
+  final String effort;
   final int window;
+
+  ClaudeRemoteModel? modelById(String id) {
+    for (final model in models) {
+      if (model.id == id) return model;
+    }
+    return null;
+  }
 }
 
 /// What the bridge did with a prompt: the id to cancel it by, and whether the
@@ -605,6 +627,7 @@ class ClaudeRemoteClient {
     required String text,
     String cwd = '',
     String model = '',
+    String effort = '',
     String permission = '',
     List<({String name, String? mediaType, Uint8List bytes})> files = const [],
   }) async {
@@ -614,6 +637,7 @@ class ClaudeRemoteClient {
         'text': text,
         'cwd': cwd,
         if (model.isNotEmpty) 'model': model,
+        if (effort.isNotEmpty) 'effort': effort,
         if (permission.isNotEmpty) 'permission': permission,
         if (files.isNotEmpty)
           'files': [
@@ -642,16 +666,25 @@ class ClaudeRemoteClient {
               id: raw['id'] as String,
               sessions: (raw['sessions'] as num?)?.toInt() ?? 0,
               name: raw['label'] as String? ?? '',
+              levels: [
+                for (final level in (raw['levels'] as List?) ?? const [])
+                  if (level is String && level.isNotEmpty) level,
+              ],
             ),
       ],
       preferred: result['preferred'] as String? ?? '',
+      effort: result['effort'] as String? ?? '',
       window: (result['window'] as num?)?.toInt() ?? 0,
     );
   }
 
-  /// The model and permission mode the task runs with from now on.
-  Future<void> setSessionSettings(String sessionId, {String? model, String? permission}) =>
-      call('session.settings', {'sessionId': sessionId, 'model': ?model, 'permission': ?permission});
+  /// The model, reasoning effort and permission mode the task runs with from
+  /// now on.
+  Future<void> setSessionSettings(String sessionId, {String? model, String? effort, String? permission}) =>
+      call('session.settings', {'sessionId': sessionId, 'model': ?model, 'effort': ?effort, 'permission': ?permission});
+
+  /// Starts the task on the computer if it is not live there already.
+  Future<void> wake(String sessionId) => call('session.wake', {'sessionId': sessionId});
 
   Future<void> archive(String sessionId, {bool archived = true}) =>
       call('session.archive', {'sessionId': sessionId, 'archived': archived});

@@ -443,7 +443,7 @@ function refreshSessions() {
 }
 
 function sessionSummary(session) {
-  const live = liveSessions.get(session.id)
+  const live = liveOf(session.id)
   const last = session.messages[session.messages.length - 1]
   let preview = ''
   if (last) {
@@ -457,7 +457,8 @@ function sessionSummary(session) {
     title: state.titles[session.id] || live?.title || session.title || session.project || session.id,
     project: session.project || '',
     cwd: session.cwd || live?.cwd || '',
-    model: sessionExtras(session.id).model || session.model || live?.model || '',
+    model: sessionModel(session),
+    effort: sessionEffort(session),
     version: session.version || '',
     gitBranch: session.gitBranch || '',
     status,
@@ -486,9 +487,11 @@ const DESKTOP_SESSIONS_DIR = path.join(
   'Claude-3p',
   'claude-code-sessions',
 )
-const desktopFileCache = new Map() // path -> { mtimeMs, id, mode, archived }
+const desktopFileCache = new Map() // path -> { mtimeMs, id, mode, archived, model, effort, focusAt }
 const desktopModeSeen = new Map() // session id -> { mode, at } (when the desktop mode last changed)
 const desktopArchiveSeen = new Map() // session id -> { archived, at } (when the desktop archive state last changed)
+const desktopModelSeen = new Map() // session id -> { model, at }
+const desktopEffortSeen = new Map() // session id -> { effort, at }
 let desktopRecordsCache = { at: 0, records: new Map() }
 
 function desktopRecords() {
@@ -520,9 +523,12 @@ function desktopRecords() {
           id: typeof raw?.cliSessionId === 'string' ? raw.cliSessionId : '',
           mode: typeof raw?.permissionMode === 'string' ? raw.permissionMode : '',
           archived: raw?.isArchived === true,
+          model: typeof raw?.model === 'string' ? raw.model : '',
+          effort: typeof raw?.effort === 'string' ? raw.effort : '',
+          focusAt: Number(raw?.lastFocusedAt) || 0,
         }
       } catch {
-        cached = { mtimeMs: stat.mtimeMs, id: '', mode: '', archived: false }
+        cached = { mtimeMs: stat.mtimeMs, id: '', mode: '', archived: false, model: '', effort: '', focusAt: 0 }
       }
       desktopFileCache.set(file, cached)
     }
@@ -537,9 +543,15 @@ function desktopRecords() {
     if (!lastArchive || lastArchive.archived !== record.archived) {
       desktopArchiveSeen.set(id, { archived: record.archived, at: record.mtimeMs })
     }
+    const lastModel = desktopModelSeen.get(id)
+    if (!lastModel || lastModel.model !== record.model) desktopModelSeen.set(id, { model: record.model, at: record.mtimeMs })
+    const lastEffort = desktopEffortSeen.get(id)
+    if (!lastEffort || lastEffort.effort !== record.effort) desktopEffortSeen.set(id, { effort: record.effort, at: record.mtimeMs })
   }
   for (const id of [...desktopModeSeen.keys()]) if (!records.has(id)) desktopModeSeen.delete(id)
   for (const id of [...desktopArchiveSeen.keys()]) if (!records.has(id)) desktopArchiveSeen.delete(id)
+  for (const id of [...desktopModelSeen.keys()]) if (!records.has(id)) desktopModelSeen.delete(id)
+  for (const id of [...desktopEffortSeen.keys()]) if (!records.has(id)) desktopEffortSeen.delete(id)
   desktopRecordsCache = { at: now, records }
   return records
 }
@@ -590,6 +602,48 @@ function sessionPermission(session) {
   if (desktop) offer(desktop.mode, desktop.at)
   offer(session.permission, session.permissionAt)
   return mode
+}
+
+/// The model this task runs with: the whole model id the desktop app records
+/// for it (e.g. `mythos-magpie-1505138152[1m]`), a pick saved from the phone,
+/// and only then the response-side id the transcript carries.
+function sessionModel(session) {
+  desktopRecords()
+  const extras = sessionExtras(session.id)
+  const desktop = desktopModelSeen.get(session.id)
+  let model = ''
+  let at = 0
+  const offer = (value, when) => {
+    if (!value) return
+    const time = Number(when) || 0
+    if (time >= at) {
+      model = value
+      at = time
+    }
+  }
+  offer(extras.model, extras.modelAt)
+  if (desktop) offer(desktop.model, desktop.at)
+  return model || extras.model || desktop?.model || session.model || ''
+}
+
+/// The reasoning effort this task runs with (`low`, `high`, `max`, ...).
+function sessionEffort(session) {
+  desktopRecords()
+  const extras = sessionExtras(session.id)
+  const desktop = desktopEffortSeen.get(session.id)
+  let effort = ''
+  let at = 0
+  const offer = (value, when) => {
+    if (!value) return
+    const time = Number(when) || 0
+    if (time >= at) {
+      effort = value
+      at = time
+    }
+  }
+  offer(extras.effort, extras.effortAt)
+  if (desktop) offer(desktop.effort, desktop.at)
+  return effort || extras.effort || desktop?.effort || ''
 }
 
 /// Per-session settings the phone picked (a model, a permission mode). They
@@ -654,21 +708,47 @@ async function modelCatalog() {
   const models = []
   const seen = new Set()
   for (const model of await gatewayModels()) {
-    models.push({ id: model.id, label: model.label, sessions: used.get(model.id) || 0 })
+    models.push({ id: model.id, label: model.label, levels: model.levels || [], sessions: used.get(model.id) || 0 })
     seen.add(model.id)
   }
   for (const [id, count] of used) {
     if (seen.has(id)) continue
-    models.push({ id, label: '', sessions: count })
+    models.push({ id, label: '', levels: [], sessions: count })
     seen.add(id)
   }
+  // The default a new task inherits on this computer: the model and effort of
+  // the desktop's most recently focused task (magpie's own gateway names),
+  // falling back to the model in the user's Claude settings on a plain install.
   let preferred = ''
-  try {
-    const settings = JSON.parse(fs.readFileSync(path.join(HOME, '.claude', 'settings.json'), 'utf8'))
-    preferred = typeof settings?.model === 'string' ? settings.model : ''
-  } catch {}
-  if (preferred && !seen.has(preferred)) models.unshift({ id: preferred, label: '', sessions: 0 })
-  return { models, preferred, window: contextWindow() }
+  let preferredEffort = ''
+  let latest = null
+  for (const record of desktopRecords().values()) {
+    if (!record.model) continue
+    if (!latest || (record.focusAt || record.mtimeMs) > (latest.focusAt || latest.mtimeMs)) latest = record
+  }
+  if (latest) {
+    preferred = latest.model
+    preferredEffort = latest.effort || ''
+    if (!seen.has(preferred)) {
+      // The desktop app may keep Claude Code's `[1m]` selector on the id while
+      // the gateway lists the plain id.
+      const base = preferred.replace(/\[1m\]$/, '')
+      if (seen.has(base)) preferred = base
+    }
+  }
+  if (!preferred) {
+    try {
+      const settings = JSON.parse(fs.readFileSync(path.join(HOME, '.claude', 'settings.json'), 'utf8'))
+      preferred = typeof settings?.model === 'string' ? settings.model : ''
+    } catch {}
+  }
+  if (!preferred) preferred = models[0]?.id || ''
+  if (preferred && !seen.has(preferred)) models.unshift({ id: preferred, label: '', levels: [], sessions: 0 })
+  if (!preferredEffort) {
+    const entry = models.find(model => model.id === preferred)
+    preferredEffort = entry?.levels?.length ? entry.levels[entry.levels.length - 1] : ''
+  }
+  return { models, preferred, effort: preferredEffort, window: contextWindow() }
 }
 
 /// What the local gateway says it serves, read once and kept for a moment so a
@@ -697,7 +777,10 @@ function readGatewayModels(base) {
       if (models) gatewayCache = { at: Date.now(), models }
       resolve(models || gatewayCache.models)
     }
-    const request = http.get(`${base.replace(/\/$/, '')}/v1/models`, { timeout: 4000 }, res => {
+    const headers = {}
+    const token = claudeEnv().ANTHROPIC_AUTH_TOKEN || claudeEnv().ANTHROPIC_API_KEY
+    if (token) headers.Authorization = `Bearer ${token}`
+    const request = http.get(`${base.replace(/\/$/, '')}/v1/models`, { timeout: 4000, headers }, res => {
       let body = ''
       res.setEncoding('utf8')
       res.on('data', chunk => {
@@ -712,7 +795,12 @@ function readGatewayModels(base) {
           // `magpie_label` carries the vendor's own wording ("ds4.1f 400K ·
           // routing group"); `display_name` is its short form.
           const label = String(raw.magpie_label || raw.display_name || '').trim()
-          models.push({ id: raw.id, label })
+          const levels = Array.isArray(raw.reasoning_levels)
+            ? raw.reasoning_levels.filter(level => typeof level === 'string' && level)
+            : Array.isArray(raw.supported_reasoning_levels)
+              ? raw.supported_reasoning_levels.map(entry => entry?.effort).filter(level => typeof level === 'string' && level)
+              : []
+          models.push({ id: raw.id, label, levels })
         }
         // A gateway with no models is still a real answer: it says so.
         done(models.length ? models : null)
@@ -804,6 +892,79 @@ function pruneLive() {
       broadcast({ event: 'session.status', data: { sessionId: id, status: 'offline', live: false } })
     }
   }
+}
+
+/// Claude Code's own live-session registry (`~/.claude/sessions/<pid>.json`):
+/// every running CLI (Claude Desktop's or one this bridge started) has one.
+/// It says which tasks are live even before a plugin hook has checked in.
+const CLAUDE_LIVE_DIR = path.join(HOME, '.claude', 'sessions')
+let liveRegistryCache = { at: 0, map: new Map() }
+
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return Boolean(err && err.code === 'EPERM')
+  }
+}
+
+function liveRegistry() {
+  const now = Date.now()
+  if (now - liveRegistryCache.at < 800) return liveRegistryCache.map
+  const map = new Map()
+  let entries = []
+  try { entries = fs.readdirSync(CLAUDE_LIVE_DIR, { withFileTypes: true }) } catch {}
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(CLAUDE_LIVE_DIR, entry.name), 'utf8'))
+      const id = typeof raw?.sessionId === 'string' ? raw.sessionId : ''
+      const pid = Number(raw?.pid) || 0
+      if (!id || !pid || !processAlive(pid)) continue
+      map.set(id, {
+        pid,
+        status: raw.status === 'busy' ? 'working' : 'idle',
+        cwd: typeof raw.cwd === 'string' ? raw.cwd : '',
+        name: typeof raw.name === 'string' ? raw.name : '',
+        updatedAt: Number(raw.updatedAt) || Number(raw.statusUpdatedAt) || now,
+      })
+    } catch {}
+  }
+  liveRegistryCache = { at: now, map }
+  return map
+}
+
+/// What the bridge knows about a task being live: the plugin's registration
+/// first, then a wake engine this bridge runs, then the CLI's own registry.
+function liveOf(sessionId) {
+  const plugin = liveSessions.get(sessionId)
+  if (plugin) return plugin
+  const engine = wakeEngines.get(sessionId)
+  if (engine && engine.child.exitCode === null) {
+    return {
+      status: engine.busy ? 'working' : 'idle',
+      currentTool: engine.currentTool || '',
+      turnId: '',
+      cwd: engine.cwd,
+      model: engine.model || '',
+      title: '',
+      lastSeen: engine.lastSeen,
+    }
+  }
+  const registry = liveRegistry().get(sessionId)
+  if (registry) {
+    return {
+      status: registry.status,
+      currentTool: '',
+      turnId: '',
+      cwd: registry.cwd,
+      model: '',
+      title: registry.name,
+      lastSeen: registry.updatedAt,
+    }
+  }
+  return null
 }
 
 function enqueueCommand(sessionId, command) {
@@ -987,7 +1148,7 @@ function methods(socket, client) {
       const paths = files.map(file => saveUpload('new', file)).filter(Boolean)
       const notes = paths.map(filePath => `[附件：${filePath}]`).join('\n')
       const body = notes ? `${text}\n\n${notes}` : text
-      return createSession(body, cwd, String(params?.model || ''), String(params?.permission || ''))
+      return createSession(body, cwd, String(params?.model || ''), String(params?.permission || ''), String(params?.effort || ''))
     },
     'session.prompt'(params) {
       const id = String(params?.sessionId || '')
@@ -1004,21 +1165,54 @@ function methods(socket, client) {
       if (!text) return { error: 'empty' }
       const mode = ['now', 'steer', 'queue', 'interrupt'].includes(params?.mode) ? params.mode : 'now'
       const live = liveSessions.get(id)
-      if (!live) {
-        // The task is not loaded on this computer: the phone's message starts
-        // it again in its own workspace, and the prompt is its first input.
-        const wakeError = wakeSession(id, text)
-        if (wakeError) return { error: wakeError }
-        return { queued: true, commandId: '', waking: true }
+      if (live) {
+        let commandId
+        if (mode === 'interrupt') {
+          enqueueCommand(id, { type: 'abort' })
+          commandId = enqueueCommand(id, { type: 'prompt', text, interrupt: true })
+        } else {
+          commandId = enqueueCommand(id, { type: mode === 'steer' ? 'steer' : 'prompt', text })
+        }
+        return { queued: true, commandId }
       }
-      let commandId
-      if (mode === 'interrupt') {
-        enqueueCommand(id, { type: 'abort' })
-        commandId = enqueueCommand(id, { type: 'prompt', text, interrupt: true })
-      } else {
-        commandId = enqueueCommand(id, { type: mode === 'steer' ? 'steer' : 'prompt', text })
+      const engine = wakeEngines.get(id)
+      if (engine && engine.child.exitCode === null) {
+        if (mode === 'interrupt') engineInterrupt(engine)
+        engineSendPrompt(engine, text)
+        return { queued: true, commandId: '', waking: false }
       }
-      return { queued: true, commandId }
+      if (liveRegistry().has(id)) {
+        // Running in Claude Desktop; the plugin hook picks this up as its
+        // command poller attaches (or already has — the registration can lag).
+        let commandId
+        if (mode === 'interrupt') {
+          enqueueCommand(id, { type: 'abort' })
+          commandId = enqueueCommand(id, { type: 'prompt', text, interrupt: true })
+        } else {
+          commandId = enqueueCommand(id, { type: mode === 'steer' ? 'steer' : 'prompt', text })
+        }
+        return { queued: true, commandId }
+      }
+      // The task is not loaded on this computer: start its engine in its own
+      // workspace and hand it this prompt.
+      const session = sessions.get(id)
+      if (!session) return { error: 'no-session' }
+      const started = startWakeEngine(session)
+      if (started.error) return { error: started.error }
+      waking.add(id)
+      engineSendPrompt(started.engine, text)
+      return { queued: true, commandId: '', waking: true }
+    },
+    'session.wake'(params) {
+      const id = String(params?.sessionId || '')
+      const session = sessions.get(id)
+      if (!session) return { error: 'no-session' }
+      if (liveSessions.has(id) || liveRegistry().has(id)) return { live: true, waking: false }
+      const engine = wakeEngines.get(id)
+      if (engine && engine.child.exitCode === null) return { live: true, waking: false }
+      const started = startWakeEngine(session)
+      if (started.error) return { error: started.error }
+      return { live: true, waking: true }
     },
     'session.cancel'(params) {
       const id = String(params?.sessionId || '')
@@ -1027,6 +1221,11 @@ function methods(socket, client) {
     },
     'session.abort'(params) {
       const id = String(params?.sessionId || '')
+      const engine = wakeEngines.get(id)
+      if (!liveSessions.has(id) && engine && engine.child.exitCode === null) {
+        engineInterrupt(engine)
+        return { queued: true, commandId: '' }
+      }
       const live = liveSessions.get(id)
       if (!live) return { error: 'not-live' }
       const commandId = enqueueCommand(id, { type: 'abort' })
@@ -1073,7 +1272,7 @@ function methods(socket, client) {
       const id = String(params?.sessionId || '')
       const session = sessions.get(id)
       if (!session) return { error: 'no-session' }
-      if (liveSessions.has(id)) return { error: 'session-active' }
+      if (liveSessions.has(id) || wakeEngines.has(id)) return { error: 'session-active' }
       try {
         fs.unlinkSync(session.file)
       } catch (err) {
@@ -1099,10 +1298,18 @@ function methods(socket, client) {
       const id = String(params?.sessionId || '')
       if (!id) return { error: 'no-session' }
       const patch = {}
-      if (typeof params?.model === 'string' && params.model) patch.model = params.model
+      const now = Date.now()
+      if (typeof params?.model === 'string' && params.model) {
+        patch.model = params.model
+        patch.modelAt = now
+      }
+      if (typeof params?.effort === 'string' && params.effort) {
+        patch.effort = params.effort
+        patch.effortAt = now
+      }
       if (typeof params?.permission === 'string' && params.permission) {
         patch.permission = params.permission
-        patch.permissionAt = Date.now()
+        patch.permissionAt = now
       }
       setSessionExtra(id, patch)
       const live = liveSessions.get(id)
@@ -1139,23 +1346,17 @@ function methods(socket, client) {
 
 // ------------------------------------------------------------------- waking
 
-// One CLI per session at a time: two runs on the same transcript would both
-// write it.
-const wakers = new Map()
-
-/// Starts this task again on the computer and hands it [text] as the next
-/// prompt, in the task's own workspace. Print mode (`-p`) is the one entry
-/// point that works without a terminal attached and still appends to the same
 /// Starts a task that does not exist yet: the phone's 新对话 names a working
 /// directory and a first message, and the CLI writes the transcript under it
 /// with an id the phone can open right away.
-function createSession(text, cwd, model, permission) {
+function createSession(text, cwd, model, permission, effort) {
   const exe = claudeExecutable()
   if (!exe) return { error: 'claude-missing' }
   const id = crypto.randomUUID()
   const dir = cwd && fs.existsSync(cwd) ? cwd : HOME
   const args = ['-p', text, '--session-id', id]
   if (model) args.push('--model', model)
+  if (effort) args.push('--effort', effort)
   if (permission) args.push('--permission-mode', permission)
   try {
     const child = spawn(exe, args, {
@@ -1170,10 +1371,12 @@ function createSession(text, cwd, model, permission) {
   } catch (err) {
     return { error: `wake-failed: ${err.message}` }
   }
+  const now = Date.now()
   setSessionExtra(id, {
     phone: true,
-    ...(model ? { model } : {}),
-    ...(permission ? { permission, permissionAt: Date.now() } : {}),
+    ...(model ? { model, modelAt: now } : {}),
+    ...(effort ? { effort, effortAt: now } : {}),
+    ...(permission ? { permission, permissionAt: now } : {}),
   })
   waking.add(id)
   sessionsDirty = true
@@ -1181,53 +1384,181 @@ function createSession(text, cwd, model, permission) {
   return { sessionId: id }
 }
 
-/// transcript, so the phone sees the turn stream in as usual.
-function wakeSession(id, text) {
-  const session = sessions.get(id)
-  if (!session) return 'no-session'
-  if (wakers.has(id)) {
-    enqueueCommand(id, { type: 'prompt', text })
-    return ''
+// Tasks the phone wakes stay live: one persistent Claude Code stream-json
+// process per task, fed over stdin and read back from stdout. Claude Desktop's
+// own sessions run the same engine, just with a window in front of it.
+const wakeEngines = new Map() // sessionId -> engine
+let engineSeq = 0
+
+function engineWrite(engine, message) {
+  try {
+    if (engine.child.exitCode === null && engine.child.stdin.writable) {
+      engine.child.stdin.write(`${JSON.stringify(message)}\n`)
+    }
+  } catch {}
+}
+
+function engineSendPrompt(engine, text) {
+  const payload = {
+    type: 'user',
+    message: { role: 'user', content: [{ type: 'text', text }] },
+    parent_tool_use_id: null,
+    session_id: engine.id,
   }
+  const send = () => {
+    engine.busy = true
+    engine.currentTool = ''
+    engine.lastSeen = Date.now()
+    engineWrite(engine, payload)
+    sessionsDirty = true
+    broadcast({ event: 'session.status', data: { sessionId: engine.id, status: 'working', live: true, currentTool: '' } })
+  }
+  if (engine.ready) send()
+  else engine.queue.push(send)
+}
+
+function engineInterrupt(engine) {
+  engineWrite(engine, { type: 'control_request', request_id: `int-${++engineSeq}`, request: { subtype: 'interrupt' } })
+}
+
+function engineFlush(engine) {
+  if (engine.ready) return
+  engine.ready = true
+  const queued = engine.queue.splice(0)
+  for (const send of queued) send()
+}
+
+function onEngineLine(engine, line) {
+  let msg
+  try { msg = JSON.parse(line) } catch { return }
+  if (!msg || typeof msg !== 'object') return
+  engine.lastSeen = Date.now()
+  if (msg.type === 'control_response') {
+    engineFlush(engine)
+    return
+  }
+  if (msg.type === 'system' && msg.subtype === 'init') {
+    engineFlush(engine)
+    return
+  }
+  if (msg.type === 'assistant') {
+    waking.delete(engine.id)
+    const content = msg.message?.content
+    if (Array.isArray(content)) {
+      for (const block of content) {
+        if (block?.type === 'tool_use' && typeof block.name === 'string' && block.name) engine.currentTool = block.name
+      }
+    }
+    return
+  }
+  if (msg.type === 'user') {
+    // Tool results come back as user rows; the tool has finished.
+    engine.currentTool = ''
+    return
+  }
+  if (msg.type === 'result') {
+    engine.busy = false
+    engine.currentTool = ''
+    engine.lastSeen = Date.now()
+    waking.delete(engine.id)
+    const record = sessions.get(engine.id)
+    if (record) {
+      const before = record.messages.length
+      readNewLines(record)
+      if (record.messages.length > before) {
+        broadcast({ event: 'session.message', data: { sessionId: engine.id, messages: record.messages.slice(before) } })
+      }
+    }
+    sessionsDirty = true
+    broadcast({ event: 'session.status', data: { sessionId: engine.id, status: 'idle', live: true, waking: false, currentTool: '' } })
+  }
+}
+
+function engineExit(engine) {
+  if (wakeEngines.get(engine.id) !== engine) return
+  wakeEngines.delete(engine.id)
+  waking.delete(engine.id)
+  const record = sessions.get(engine.id)
+  if (record) {
+    const before = record.messages.length
+    readNewLines(record)
+    if (record.messages.length > before) {
+      broadcast({ event: 'session.message', data: { sessionId: engine.id, messages: record.messages.slice(before) } })
+    }
+  }
+  sessionsDirty = true
+  broadcast({ event: 'session.status', data: { sessionId: engine.id, status: 'offline', live: false, waking: false, currentTool: '' } })
+}
+
+function startWakeEngine(session) {
+  const current = wakeEngines.get(session.id)
+  if (current && current.child.exitCode === null) return { engine: current }
   const exe = claudeExecutable()
-  if (!exe) return 'claude-missing'
-  const extras = sessionExtras(id)
-  const args = ['-p', text, '--resume', id]
-  if (extras.model) args.push('--model', extras.model)
-  args.push('--permission-mode', sessionPermission(session))
+  if (!exe) return { error: 'claude-missing' }
+  const model = sessionModel(session)
+  const effort = sessionEffort(session)
+  const permission = sessionPermission(session)
+  const args = ['--print', '--output-format', 'stream-json', '--input-format', 'stream-json', '--verbose', '--resume', session.id]
+  if (model) args.push('--model', model)
+  if (effort) args.push('--effort', effort)
+  if (permission) args.push('--permission-mode', permission)
+  if (permission === 'bypassPermissions') args.push('--allow-dangerously-skip-permissions')
   let child
   try {
     child = spawn(exe, args, {
       cwd: session.cwd || HOME,
       windowsHide: true,
-      detached: true,
-      stdio: 'ignore',
+      stdio: ['pipe', 'pipe', 'pipe'],
       env: { ...process.env, ...claudeEnv() },
     })
   } catch (err) {
-    return `wake-failed: ${err.message}`
+    return { error: `wake-failed: ${err.message}` }
   }
-  wakers.set(id, child)
-  waking.add(id)
-  setSessionExtra(id, { phone: true })
-  sessionsDirty = true
-  broadcast({ event: 'session.status', data: { sessionId: id, status: 'working', waking: true } })
-  const finish = () => {
-    if (wakers.get(id) === child) wakers.delete(id)
-    waking.delete(id)
-    const record = sessions.get(id)
-    if (record) {
-      const before = record.messages.length
-      readNewLines(record)
-      if (record.messages.length > before) {
-        broadcast({ event: 'session.message', data: { sessionId: id, messages: record.messages.slice(before) } })
-      }
+  const engine = {
+    id: session.id,
+    child,
+    ready: false,
+    busy: false,
+    queue: [],
+    buffer: '',
+    errors: '',
+    currentTool: '',
+    cwd: session.cwd || HOME,
+    model,
+    effort,
+    lastSeen: Date.now(),
+    startedAt: Date.now(),
+  }
+  wakeEngines.set(session.id, engine)
+  setSessionExtra(session.id, { phone: true })
+  child.stdin.on('error', () => {})
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('data', chunk => {
+    engine.buffer += chunk
+    let index
+    while ((index = engine.buffer.indexOf('\n')) >= 0) {
+      const line = engine.buffer.slice(0, index)
+      engine.buffer = engine.buffer.slice(index + 1)
+      if (line.trim()) onEngineLine(engine, line)
     }
-    sessionsDirty = true
-    broadcast({ event: 'session.status', data: { sessionId: id, status: 'offline', waking: false } })
-  }
-  child.on('exit', finish)
-  child.on('error', finish)
+  })
+  child.stderr.setEncoding('utf8')
+  child.stderr.on('data', chunk => { engine.errors = (engine.errors + chunk).slice(-2000) })
+  child.on('error', err => { engine.errors = String(err?.message || err) })
+  child.on('exit', () => engineExit(engine))
+  engineWrite(engine, { type: 'control_request', request_id: `init-${++engineSeq}`, request: { subtype: 'initialize', hooks: {} } })
+  sessionsDirty = true
+  broadcast({ event: 'session.status', data: { sessionId: session.id, status: 'idle', live: true, waking: waking.has(session.id), currentTool: '' } })
+  return { engine }
+}
+
+function wakeSession(id, text) {
+  const session = sessions.get(id)
+  if (!session) return 'no-session'
+  const started = startWakeEngine(session)
+  if (started.error) return started.error
+  waking.add(id)
+  engineSendPrompt(started.engine, text)
   return ''
 }
 
@@ -1585,6 +1916,13 @@ control.listen(CONTROL_PORT, '127.0.0.1')
 
 setInterval(() => {
   pruneLive()
+  // Woken engines live as long as the desktop app's warm sessions do: an idle
+  // one is let go after half an hour.
+  for (const engine of [...wakeEngines.values()]) {
+    if (!engine.busy && Date.now() - engine.lastSeen > 30 * 60 * 1000) {
+      try { engine.child.kill() } catch {}
+    }
+  }
   // Tail the transcripts of live sessions so the phone sees new turns stream in.
   for (const [id, live] of liveSessions) {
     const session = sessions.get(id)

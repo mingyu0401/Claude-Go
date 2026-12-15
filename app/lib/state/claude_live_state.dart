@@ -182,3 +182,14 @@ class ClaudeLiveController extends AsyncNotifier<ClaudeLiveState> {
 final claudeLiveProvider = AsyncNotifierProvider.autoDispose.family<ClaudeLiveController, ClaudeLiveState, String>(
   ClaudeLiveController.new,
 );
+
+/// The workspace (cwd) the next Claude 新对话 starts in: set when it is opened
+/// from a task (that task's workspace), kept while the new-task screen is up.
+class ClaudeNewChatCwd extends Notifier<String?> {
+  @override
+  String? build() => null;
+
+  void set(String? value) => state = value;
+}
+
+final claudeNewChatCwdProvider = NotifierProvider<ClaudeNewChatCwd, String?>(ClaudeNewChatCwd.new);

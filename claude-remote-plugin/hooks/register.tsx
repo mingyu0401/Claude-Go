@@ -148,18 +148,15 @@ async function submitPrompt($: Engine, text: string): Promise<void> {
 /// which is what the person asked for, so the phone is told what happened
 /// rather than shown a failure it cannot act on.
 async function steerPrompt($: Engine, sessionId: string, text: string): Promise<void> {
-  const send = ($.session as any)?.send
-  if (typeof send === 'function') {
-    try {
-      // `to` is the session id itself (the engine validates a non-empty string).
-      const sent = await send.call($.session, { to: sessionId, text })
-      if (sent?.isDelivered !== false) return
-      if (sent?.reason) throw new Error(String(sent.reason))
-    } catch (error) {
-      // A build whose delivery loop refused the words: the submit below still
-      // lands them, which is what the person asked for.
-      if (error instanceof Error && /isDelivered false/.test(error.message)) throw error
-    }
+  try {
+    // `to` is the session id itself (the engine validates a non-empty string).
+    const sent = await $.session.send({ to: sessionId, text })
+    if (sent?.isDelivered !== false) return
+    if (sent?.reason) throw new Error(String(sent.reason))
+  } catch (error) {
+    // A build whose delivery loop refused the words: the submit below still
+    // lands them, which is what the person asked for.
+    if (error instanceof Error && /isDelivered false/.test(error.message)) throw error
   }
   await submitPrompt($, text)
 }

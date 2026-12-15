@@ -39,7 +39,6 @@ import '../chat/widgets/plus_panel.dart';
 import '../chat/widgets/quote_chip.dart';
 import '../chat/widgets/tool_row.dart';
 import '../chat/widgets/turn_footnote.dart';
-import '../chat/widgets/turn_process.dart';
 import '../chat/widgets/user_bubble.dart';
 import '../common/app_sheet.dart';
 import '../common/bleed.dart';
@@ -52,6 +51,7 @@ import '../settings/settings_widgets.dart' show SettingsTile;
 import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 import 'claude_media.dart';
+import 'claude_process.dart';
 import 'claude_session_controls.dart';
 import 'claude_transcript.dart';
 
@@ -136,9 +136,15 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
       cloudLikely: () => ref.read(voiceCloudLikelyProvider)(),
       signedIn: () => ref.read(accountProvider).signedIn,
     );
+    // 新对话 opened from here (or from the drawer after viewing this task)
+    // starts in this task's workspace.
+    ref.read(claudeNewChatCwdProvider.notifier).set(widget.session.cwd);
     _events = widget.client.events.listen(_onEvent);
     unawaited(_load(initial: true));
     unawaited(_loadCatalog());
+    // Opening a task (and with it the phone's first screen) wakes it on the
+    // computer when it is not live there; already-live tasks are left alone.
+    unawaited(widget.client.wake(widget.session.id).then<void>((_) {}, onError: (_) {}));
     _timer = Timer.periodic(const Duration(seconds: 3), (_) => unawaited(_load(initial: false)));
   }
 
@@ -153,14 +159,14 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
 
   /// The model and permission mode the task runs with from now on: the bridge
   /// remembers them for the next wake-up too.
-  Future<void> _applySettings({String? model, String? permission}) async {
+  Future<void> _applySettings({String? model, String? effort, String? permission}) async {
     final before = _session;
     // A task the computer is running follows the desktop's mode; the phone's
     // pick is saved for the next wake instead of pretending it changed now.
     final livePermission = permission != null && _session.isLive;
-    if (!livePermission) setState(() => _session = _session.copyWith(model: model, permission: permission));
+    if (!livePermission) setState(() => _session = _session.copyWith(model: model, effort: effort, permission: permission));
     try {
-      await widget.client.setSessionSettings(widget.session.id, model: model, permission: permission);
+      await widget.client.setSessionSettings(widget.session.id, model: model, effort: effort, permission: permission);
       if (livePermission) _toast('任务正在电脑上运行，权限模式以电脑为准；这里的选择会在下次从手机唤醒时生效。');
     } on ClaudeRemoteException catch (error) {
       if (mounted) setState(() => _session = before);
@@ -706,15 +712,20 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
               // 新对话 mirrors the menu key, as in the chat's own header: it
               // leaves this task (the computer keeps running it).
               onNewChat: widget.embedded
-                  ? () => ref.read(currentSessionProvider.notifier).select(null)
+                  ? () {
+                      // 新对话 opened from this task starts in its workspace.
+                      ref.read(claudeNewChatCwdProvider.notifier).set(_session.cwd);
+                      ref.read(currentSessionProvider.notifier).select(null);
+                    }
                   : null,
-              // 顶栏右侧: the model this task runs with, picked from the models
-              // this computer has actually run.
+              // 顶栏右侧: the model and effort this task runs with, picked from
+              // the models this computer has actually run.
               trailing: ClaudeModelChip(
                 model: _session.model,
+                effort: _session.effort,
                 catalog: _catalog,
                 grouped: true,
-                onSelected: (model) => unawaited(_applySettings(model: model)),
+                onSelected: (model, effort) => unawaited(_applySettings(model: model, effort: effort)),
               ),
             ),
           ),
@@ -849,7 +860,7 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
       ),
       ToolCallRow(:final item, :final card) => ToolRow(item: item, card: card, onRespond: _noRespond),
       ToolGroupRow(:final tools, :final live) => ToolGroup(tools: tools, live: live, onRespond: _noRespond),
-      final TurnProcessRow row => TurnProcess(row: row, buildRow: _rowWidget, gapBefore: replayGapBefore),
+      final TurnProcessRow row => ClaudeTurnProcess(row: row),
       NoticeRowData(:final item) => NoticeRow(item: item),
       ChangeCardRow(:final files) => ChangeCard(files: files),
       CommandNoticeRow(:final notice) => CommandRow(notice: notice),
