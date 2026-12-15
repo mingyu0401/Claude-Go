@@ -149,6 +149,7 @@ class ClaudeRemoteSession {
     bool? pinned,
     String? permission,
     ClaudeRemoteQuestion? question,
+    bool clearQuestion = false,
     int? contextTokens,
     int? contextWindow,
   }) => ClaudeRemoteSession(
@@ -169,7 +170,7 @@ class ClaudeRemoteSession {
     archived: archived ?? this.archived,
     pinned: pinned ?? this.pinned,
     permission: permission ?? this.permission,
-    question: question ?? this.question,
+    question: clearQuestion ? null : (question ?? this.question),
     contextTokens: contextTokens ?? this.contextTokens,
     contextWindow: contextWindow ?? this.contextWindow,
   );

@@ -506,6 +506,10 @@ function sessionSummary(session) {
           // Answered on the phone by the plugin: the plugin is waiting on it
           // right now. Otherwise the phone may still answer (as the person's
           // next message) when the task is live and no tool result exists.
+          // A question can be answered on the phone whenever the task is live
+          // (the desktop window's dialog, or the engine's turn) and the call
+          // has no result yet. The plugin's own wait (questionWaits) is one
+          // path; the other hands the answer to the task as its next message.
           askable:
             questionWaits.has(`${session.id}|${session.question.callId}`) ||
             (Boolean(liveOf(session.id)) && !session.messages.some(message => message.role === 'tool' && message.toolUseId === session.question.callId && message.result)),

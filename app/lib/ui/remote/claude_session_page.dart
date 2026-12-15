@@ -190,6 +190,14 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
         currentTool: widget.session.currentTool,
       );
     }
+    // The question is read with the transcript's summary: the page's own copy
+    // must take a newly asked one (and drop a settled one) even before its
+    // next poll.
+    if (widget.session.id == _session.id && widget.session.question?.callId != _session.question?.callId) {
+      _session = widget.session.question == null
+          ? _session.copyWith(clearQuestion: true)
+          : _session.copyWith(question: widget.session.question);
+    }
   }
 
   @override
@@ -467,7 +475,7 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
     try {
       await widget.client.answer(widget.session.id, question.callId, answers);
       if (!mounted) return;
-      setState(() => _session = _session.copyWith(question: null));
+      setState(() => _session = _session.copyWith(clearQuestion: true));
       unawaited(_load(initial: false));
     } on ClaudeRemoteException catch (error) {
       _toast('回答没有送达（${error.code}）。');

@@ -126,8 +126,7 @@ class _ClaudeQuestionCardState extends State<ClaudeQuestionCard> {
                     '回答会作为你的下一条消息发给 Claude。',
                     style: theme.textTheme.bodySmall?.copyWith(color: DshColors.of(context).textTertiary),
                   ),
-                ),
-              for (var i = 0; i < questions.length; i++) ...[
+                ),              for (var i = 0; i < questions.length; i++) ...[
                 if (i > 0) const SizedBox(height: 24),
                 _QuestionBlock(
                   question: questions[i],
