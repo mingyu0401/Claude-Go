@@ -254,6 +254,23 @@ function ingestLine(session, line) {
   // Machine-written companions (a picture's size note, injected context) are
   // not the person's words: the phone would show them as a bubble of their own.
   if (row.isMeta === true) return
+  // 插话: words delivered into a running turn are written as a queued_command
+  // attachment, not a user message. They are the person's words all the same;
+  // without them the phone's pending bubble never hears its echo.
+  if (row.type === 'attachment' && row.attachment?.type === 'queued_command') {
+    const origin = row.attachment.origin?.kind
+    if (origin === 'human' && typeof row.attachment.prompt === 'string' && !row.attachment.prompt.trimStart().startsWith('<')) {
+      const split = splitAttachments(cleanUserText(row.attachment.prompt))
+      const images = []
+      for (const image of split.images) images.push(image)
+      if (split.text || images.length) {
+        if (!session.title && split.text) session.title = split.text.slice(0, 90)
+        if (split.text) session.lastUserText = split.text
+        pushMessage(session, { role: 'user', text: split.text, at, images })
+      }
+    }
+    return
+  }
   if (row.type === 'user') {
     // Each prompt row records the permission mode it ran under (auto, default,
     // acceptEdits, plan, bypassPermissions); the last one is the task's mode.
@@ -646,6 +663,13 @@ function sessionEffort(session) {
   return effort || extras.effort || desktop?.effort || ''
 }
 
+/// The permission mode the desktop's window is running a task in right now
+/// (the plugin registers it), or null when it has not said.
+function desktopLivePermission(sessionId) {
+  const live = liveSessions.get(sessionId)
+  return live && typeof live.permission === 'string' && live.permission ? live.permission : null
+}
+
 /// Per-session settings the phone picked (a model, a permission mode). They
 /// survive restarts because waking a task uses them.
 function sessionExtras(id) {
@@ -866,6 +890,7 @@ function touchLive(sessionId, patch) {
     cwd: '',
     model: '',
     title: '',
+    permission: '',
   }
   const next = { ...previous, ...patch, lastSeen: Date.now() }
   liveSessions.set(sessionId, next)
@@ -875,7 +900,8 @@ function touchLive(sessionId, patch) {
     previous.turnId !== next.turnId ||
     previous.title !== next.title ||
     previous.model !== next.model ||
-    previous.cwd !== next.cwd
+    previous.cwd !== next.cwd ||
+    previous.permission !== next.permission
   if (changed) {
     sessionsDirty = true
     broadcast({ event: 'session.status', data: { sessionId, ...next } })
@@ -994,16 +1020,63 @@ function stopEngine(engine) {
 function enqueueCommand(sessionId, command) {
   const list = commands.get(sessionId) || []
   const id = `${Date.now().toString(36)}-${++commandSeq}`
-  list.push({ ...command, id, at: Date.now() })
+  list.push({ ...command, id, at: Date.now(), takenAt: 0 })
   commands.set(sessionId, list)
+  saveCommands()
   return id
 }
 
+/// Handed-over commands outlive a bridge restart: the plugin reload that
+/// restarts the bridge can otherwise swallow a phone prompt nobody answers.
+function saveCommands() {
+  const saved = {}
+  for (const [sessionId, list] of commands) {
+    const kept = list.filter(command => Date.now() - command.at < 10 * 60 * 1000)
+    if (kept.length) saved[sessionId] = kept
+  }
+  state.commands = saved
+  saveState()
+}
+
+function restoreCommands() {
+  const saved = state.commands && typeof state.commands === 'object' ? state.commands : {}
+  for (const [sessionId, list] of Object.entries(saved)) {
+    if (!Array.isArray(list)) continue
+    const kept = list
+      .filter(command => command && typeof command.id === 'string' && Date.now() - Number(command.at) < 10 * 60 * 1000)
+      .map(command => ({ ...command, takenAt: 0 }))
+    if (kept.length) commands.set(sessionId, kept)
+  }
+}
+
+/// Hands the plugin the commands it has not taken yet. Taken commands stay in
+/// the queue until their result arrives, so one that the plugin took but never
+/// ran (its loop died mid-delivery, the window closed) is handed over again
+/// instead of being lost; the plugin drops a redelivery it has already
+/// delivered (the transcript echo is its record).
 function takeCommands(sessionId) {
-  if (!commands.has(sessionId)) return []
   const list = commands.get(sessionId)
-  commands.delete(sessionId)
-  return list
+  if (!list || !list.length) return []
+  const now = Date.now()
+  const out = []
+  for (const command of list) {
+    // A command the plugin took and never answered, for a while: hand it over
+    // again (the next delivery is the same id, so the phone's bubble stays).
+    if (command.takenAt && now - command.takenAt < 20000) continue
+    command.takenAt = now
+    out.push(command)
+  }
+  return out
+}
+
+function commandAnswered(sessionId, commandId) {
+  const list = commands.get(sessionId)
+  if (!list) return
+  const index = list.findIndex(command => command.id === commandId)
+  if (index < 0) return
+  list.splice(index, 1)
+  if (!list.length) commands.delete(sessionId)
+  saveCommands()
 }
 
 function cancelCommand(sessionId, commandId) {
@@ -1013,6 +1086,7 @@ function cancelCommand(sessionId, commandId) {
   if (index < 0) return false
   list.splice(index, 1)
   if (!list.length) commands.delete(sessionId)
+  saveCommands()
   return true
 }
 
@@ -1202,8 +1276,7 @@ function methods(socket, client) {
           commandId = enqueueCommand(id, { type: mode === 'steer' ? 'steer' : 'prompt', text })
         }
         return { queued: true, commandId }
-      }
-      const live = liveSessions.get(id)
+      }      const live = liveSessions.get(id)
       if (live) {
         let commandId
         if (mode === 'interrupt') {
@@ -1906,6 +1979,7 @@ const control = http.createServer(async (req, res) => {
       }
       if (body.title) patch.title = body.title
       if (body.model) patch.model = body.model
+      if (typeof body.permission === 'string' && body.permission) patch.permission = body.permission
       touchLive(id, patch)
       if (body.type === 'prompt') {
         return json(res, 200, { ok: true })
@@ -1928,6 +2002,7 @@ const control = http.createServer(async (req, res) => {
           at: Date.now(),
         }
         commandResults.set(body.sessionId, result)
+        if (body.commandId) commandAnswered(body.sessionId, body.commandId)
         touchLive(body.sessionId, {})
         // The phone shows a queued prompt until its echo; a command that
         // failed must come back to the composer instead of waiting forever.
@@ -1962,6 +2037,20 @@ control.on('error', err => {
 
 setInterval(() => {
   pruneLive()
+  // A phone command nobody answers (the plugin's window closed, the CLI went
+  // away) must not leave the phone's bubble waiting forever: after a minute it
+  // is reported as failed, which puts the words back in the composer.
+  for (const [sessionId, list] of [...commands]) {
+    const stale = list.filter(command => Date.now() - command.at > 60000)
+    if (!stale.length) continue
+    for (const command of stale) commandAnswered(sessionId, command.id)
+    for (const command of stale) {
+      broadcast({
+        event: 'command.result',
+        data: { sessionId, commandId: command.id, ok: false, error: 'timeout', at: Date.now() },
+      })
+    }
+  }
   // The wake host's engines (and what they are doing) mirrored into live
   // state, with their transcripts tailed the same way. The host is (re)started
   // here too: it is a separate process, so a bridge restart need not lose it,
@@ -2010,6 +2099,7 @@ setInterval(() => {
 refreshSessions()
 lastRefresh = Date.now()
 sessionsDirty = false
+restoreCommands()
 
 process.on('uncaughtException', err => {
   console.error('claude-remote bridge error:', err.stack || err.message)

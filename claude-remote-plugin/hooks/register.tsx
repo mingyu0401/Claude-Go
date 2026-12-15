@@ -39,6 +39,10 @@ type Active = {
 
 let active: Active | undefined
 
+/// Command ids this session has already run, kept in the plugin store so a
+/// plugin reload does not run a redelivered command twice (see the loop).
+const delivered = new Set<string>()
+
 async function request($: Engine, path: string, body?: unknown): Promise<any> {
   const res = await $.http.fetch(`${CONTROL}${path}`, body === undefined
     ? undefined
@@ -134,30 +138,22 @@ async function pushInfo($: Engine, value: any) {
 
 /// Submits a phone prompt as the person's own words. A submit made while a
 /// turn runs is queued by the engine and may stay unresolved until that turn
-/// ends; the command loop must not wait on it past a timeout.
+/// ends; the command loop must not wait on it past a timeout (the words are in
+/// the engine's queue by then, which is what the phone asked for).
 async function submitPrompt($: Engine, text: string): Promise<void> {
   const submitted = Promise.resolve($.prompt.submit({ text, asUser: true }))
   submitted.catch(() => {})
-  const timeout = new Promise<void>(resolve => setTimeout(resolve, 15000))
+  const timeout = new Promise<void>(resolve => setTimeout(resolve, 6000))
   await Promise.race([submitted, timeout])
 }
 
-/// 插话: the words go into the running turn instead of waiting behind it. The
-/// engine's own `session.send` is the direct path; when this build does not
-/// expose it (or it declines the delivery) the submit still lands the text,
-/// which is what the person asked for, so the phone is told what happened
-/// rather than shown a failure it cannot act on.
-async function steerPrompt($: Engine, sessionId: string, text: string): Promise<void> {
-  try {
-    // `to` is the session id itself (the engine validates a non-empty string).
-    const sent = await $.session.send({ to: sessionId, text })
-    if (sent?.isDelivered !== false) return
-    if (sent?.reason) throw new Error(String(sent.reason))
-  } catch (error) {
-    // A build whose delivery loop refused the words: the submit below still
-    // lands them, which is what the person asked for.
-    if (error instanceof Error && /isDelivered false/.test(error.message)) throw error
-  }
+/// 插话: the words join the running turn instead of waiting behind it.
+/// Claude Code's own queue does exactly that — a human prompt submitted while
+/// a turn runs is injected at the turn's next step (`queued_command`). The
+/// plugin's `session.send` is for other sessions/agents (a bare session id
+/// there is looked up as a teammate address and misses), so steering goes
+/// through the submit path.
+async function steerPrompt($: Engine, text: string): Promise<void> {
   await submitPrompt($, text)
 }
 
@@ -216,6 +212,12 @@ export const register: Register = (on, options) => {
       },
     }
     active = state
+
+    const deliveredKey = `delivered:${sessionId}`
+    try {
+      const saved = await $.store.get(deliveredKey)
+      if (Array.isArray(saved)) for (const id of saved) if (typeof id === 'string') delivered.add(id)
+    } catch {}
 
     try {
       await $.command.register({
@@ -284,6 +286,14 @@ export const register: Register = (on, options) => {
       }
       const list = Array.isArray(result?.commands) ? result.commands : []
       for (const command of list) {
+        // The bridge hands a command over again when its answer never arrived
+        // (this loop died mid-delivery, the window closed, the bridge
+        // restarted). One already delivered in this session's lifetime is not
+        // sent a second time; the transcript echo is the record.
+        if (delivered.has(command.id)) {
+          await state.post('/live/result', { sessionId, commandId: command.id, ok: true, error: '' })
+          continue
+        }
         let ok = true
         let error = ''
         try {
@@ -291,7 +301,7 @@ export const register: Register = (on, options) => {
             await submitPrompt($, command.text)
           } else if (command.type === 'steer' && typeof command.text === 'string') {
             // 插话: delivered into the running turn instead of waiting for it.
-            await steerPrompt($, sessionId, command.text)
+            await steerPrompt($, command.text)
           } else if (command.type === 'abort') {
             if (!state.turnId) throw new Error('没有正在运行的回合')
             await $.turn.abort({ turnId: state.turnId })
@@ -302,7 +312,23 @@ export const register: Register = (on, options) => {
           ok = false
           error = err instanceof Error ? err.message : String(err)
         }
-        await state.post('/live/result', { sessionId, commandId: command.id, ok, error })
+        delivered.add(command.id)
+        // The store keeps a bounded tail of what ran here.
+        while (delivered.size > 64) {
+          const first = delivered.values().next().value
+          if (first === undefined) break
+          delivered.delete(first)
+        }
+        try {
+          await $.store.set(deliveredKey, [...delivered])
+        } catch {}
+        // A result that did not reach the bridge is retried once: the bridge
+        // keeps the command until it hears back.
+        const posted = await state.post('/live/result', { sessionId, commandId: command.id, ok, error })
+        if (!posted) {
+          await $.clock.sleep(400)
+          await state.post('/live/result', { sessionId, commandId: command.id, ok, error })
+        }
       }
     }))
 

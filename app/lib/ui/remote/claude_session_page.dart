@@ -287,6 +287,9 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
       final requestId = commandId == null ? null : _commandIds[commandId];
       if (!ok && requestId != null) {
         _failPending(requestId, data['error'] as String? ?? '发送失败');
+      } else if (ok) {
+        // Delivered: the bubble waits for its echo, which a later read brings.
+        unawaited(_load(initial: false));
       }
       return;
     }
@@ -352,7 +355,9 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
       a.isError == b.isError &&
       a.at == b.at;
 
-  /// A prompt the bridge echoed back is no longer pending.
+  /// A prompt the bridge echoed back is no longer pending. Steered words come
+  /// back as a queued-command row (the bridge reads it as the person's
+  /// message), so the same text match covers both.
   void _dropEchoed() {
     if (_pending.isEmpty) return;
     final echoed = {
