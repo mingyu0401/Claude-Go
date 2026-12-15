@@ -7,7 +7,7 @@ Claude Remote 是 Claude Desktop 的局域网远程插件。它在电脑上运�
 在本机终端里把本目录加为插件市场并安装到用户级，之后每个 Claude 会话都会加载它：
 
 ```bash
-claude plugin marketplace add "C:\ClaudePLAY\Claude Go\src\claude-remote-plugin"
+claude plugin marketplace add "<仓库路径>\claude-remote-plugin"
 claude plugin install lan-remote@claude-remote -y
 ```
 
@@ -36,7 +36,7 @@ claude plugin install lan-remote@claude-remote -y
 ## 手机上能做的
 
 - 顶栏右侧：模型胶囊，列出这台电脑实际跑过的模型，选完即写入该任务。
-- 发送框上方：权限 pill，Claude Code 的四种模式（每次询问 / 自动接受编辑 / 只做计划 / 完全权限）。
+- 发送框上方：权限 pill，列出与桌面端一致的五种权限模式（自动 / 手动 / 接受编辑 / 计划 / 绕过权限），并跟随电脑端该任务的当前模式；手机上的选择用于下次唤醒该任务。
 - 发送框内右侧：上下文占用环，按该任务最后一次请求的 token 与压缩窗口算。
 - 侧滑抽屉长按任务：置顶、重命名、移到文件夹、分享（复制为文本）、多选、归档、永久删除。归档与置顶由桥接保存在 `~/.claude-remote/state.json`（Claude Code 本身没有这两项）。
 - 图片：手机发来的图片在两端都显示为图像；电脑端转录里的图片块，手机也能看到。

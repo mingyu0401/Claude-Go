@@ -57,9 +57,11 @@ state.hostId = state.hostId || crypto.randomBytes(8).toString('hex')
 state.hostName = state.hostName || os.hostname()
 state.devices = Array.isArray(state.devices) ? state.devices : []
 state.discovery = state.discovery !== false
-// The phone's own filing of the computer's tasks: Claude Code keeps no archive
-// or pin of its own, so these live here, keyed by session id.
+// The phone's own filing of the computer's tasks: pins live here; archive
+// state follows the desktop app's records, with the phone's pick kept as an
+// override stamped in archivedAt until the desktop's own state changes later.
 state.archived = Array.isArray(state.archived) ? state.archived : []
+state.archivedAt = state.archivedAt && typeof state.archivedAt === 'object' ? state.archivedAt : {}
 state.pinned = Array.isArray(state.pinned) ? state.pinned : []
 state.titles = state.titles && typeof state.titles === 'object' ? state.titles : {}
 state.sessionSettings = state.sessionSettings && typeof state.sessionSettings === 'object' ? state.sessionSettings : {}
@@ -126,6 +128,8 @@ function emptySession(id, file) {
     project: '',
     title: '',
     model: '',
+    permission: '',
+    permissionAt: 0,
     version: '',
     gitBranch: '',
     createdAt: 0,
@@ -251,6 +255,12 @@ function ingestLine(session, line) {
   // not the person's words: the phone would show them as a bubble of their own.
   if (row.isMeta === true) return
   if (row.type === 'user') {
+    // Each prompt row records the permission mode it ran under (auto, default,
+    // acceptEdits, plan, bypassPermissions); the last one is the task's mode.
+    if (typeof row.permissionMode === 'string' && row.permissionMode) {
+      session.permission = row.permissionMode
+      session.permissionAt = at
+    }
     const content = row.message?.content
     let text = ''
     let hasToolResult = false
@@ -460,12 +470,126 @@ function sessionSummary(session) {
     preview,
     lastRole: last?.role || '',
     turnId: live?.turnId || '',
-    archived: state.archived.includes(session.id),
+    archived: sessionArchived(session),
     pinned: state.pinned.includes(session.id),
-    permission: sessionExtras(session.id).permission || 'default',
+    permission: sessionPermission(session),
     contextTokens: usage.tokens,
     contextWindow: usage.window,
   }
+}
+
+/// Claude Desktop keeps a small JSON record for each task under
+/// `%LOCALAPPDATA%\Claude-3p\claude-code-sessions\<account>\<store>\local_*.json`;
+/// its `permissionMode` is what the desktop's own mode menu shows for the task.
+const DESKTOP_SESSIONS_DIR = path.join(
+  process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local'),
+  'Claude-3p',
+  'claude-code-sessions',
+)
+const desktopFileCache = new Map() // path -> { mtimeMs, id, mode, archived }
+const desktopModeSeen = new Map() // session id -> { mode, at } (when the desktop mode last changed)
+const desktopArchiveSeen = new Map() // session id -> { archived, at } (when the desktop archive state last changed)
+let desktopRecordsCache = { at: 0, records: new Map() }
+
+function desktopRecords() {
+  const now = Date.now()
+  if (now - desktopRecordsCache.at < 1500) return desktopRecordsCache.records
+  const paths = []
+  const walk = dir => {
+    let entries
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }) } catch { return }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) walk(full)
+      else if (entry.isFile() && entry.name.startsWith('local_') && entry.name.endsWith('.json')) paths.push(full)
+    }
+  }
+  walk(DESKTOP_SESSIONS_DIR)
+  const livePaths = new Set(paths)
+  for (const file of [...desktopFileCache.keys()]) if (!livePaths.has(file)) desktopFileCache.delete(file)
+  const records = new Map()
+  for (const file of paths) {
+    let stat
+    try { stat = fs.statSync(file) } catch { continue }
+    let cached = desktopFileCache.get(file)
+    if (!cached || cached.mtimeMs !== stat.mtimeMs) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(file, 'utf8'))
+        cached = {
+          mtimeMs: stat.mtimeMs,
+          id: typeof raw?.cliSessionId === 'string' ? raw.cliSessionId : '',
+          mode: typeof raw?.permissionMode === 'string' ? raw.permissionMode : '',
+          archived: raw?.isArchived === true,
+        }
+      } catch {
+        cached = { mtimeMs: stat.mtimeMs, id: '', mode: '', archived: false }
+      }
+      desktopFileCache.set(file, cached)
+    }
+    if (!cached.id) continue
+    const prior = records.get(cached.id)
+    if (!prior || cached.mtimeMs > prior.mtimeMs) records.set(cached.id, cached)
+  }
+  for (const [id, record] of records) {
+    const last = desktopModeSeen.get(id)
+    if (!last || last.mode !== record.mode) desktopModeSeen.set(id, { mode: record.mode, at: record.mtimeMs })
+    const lastArchive = desktopArchiveSeen.get(id)
+    if (!lastArchive || lastArchive.archived !== record.archived) {
+      desktopArchiveSeen.set(id, { archived: record.archived, at: record.mtimeMs })
+    }
+  }
+  for (const id of [...desktopModeSeen.keys()]) if (!records.has(id)) desktopModeSeen.delete(id)
+  for (const id of [...desktopArchiveSeen.keys()]) if (!records.has(id)) desktopArchiveSeen.delete(id)
+  desktopRecordsCache = { at: now, records }
+  return records
+}
+
+/// Whether this task is filed away. Tasks the desktop app knows follow its own
+/// archive state; a pick made on the phone wins until the desktop's state
+/// changes later. Tasks that exist only as old transcript files are not the
+/// desktop's tasks at all, so the drawer leaves them out of the computer's list.
+function sessionArchived(session) {
+  desktopRecords()
+  const desktop = desktopArchiveSeen.get(session.id)
+  const phoneAt = Number(state.archivedAt[session.id]) || 0
+  if (desktop && phoneAt <= desktop.at) return desktop.archived
+  return state.archived.includes(session.id)
+}
+
+function inComputerList(session) {
+  desktopRecords()
+  return (
+    desktopRecordsCache.records.has(session.id) ||
+    liveSessions.has(session.id) ||
+    waking.has(session.id) ||
+    sessionExtras(session.id).phone === true
+  )
+}
+
+/// The permission mode the computer has for this task. A task running on the
+/// computer follows the desktop's record; a pick saved from the phone applies
+/// the next wake and stays shown until the computer's own mode is newer.
+function sessionPermission(session) {
+  desktopRecords()
+  const extras = sessionExtras(session.id)
+  const desktop = desktopModeSeen.get(session.id)
+  if (liveSessions.has(session.id)) {
+    return desktop?.mode || session.permission || extras.permission || 'default'
+  }
+  let mode = 'default'
+  let at = 0
+  const offer = (value, when) => {
+    if (!value) return
+    const time = Number(when) || 0
+    if (time >= at) {
+      mode = value
+      at = time
+    }
+  }
+  offer(extras.permission, extras.permissionAt)
+  if (desktop) offer(desktop.mode, desktop.at)
+  offer(session.permission, session.permissionAt)
+  return mode
 }
 
 /// Per-session settings the phone picked (a model, a permission mode). They
@@ -628,6 +752,7 @@ function listSessionSummaries() {
   const out = []
   for (const session of sessions.values()) {
     if (session.messages.length === 0 && !liveSessions.has(session.id) && !waking.has(session.id)) continue
+    if (!inComputerList(session)) continue
     out.push(sessionSummary(session))
   }
   out.sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt)
@@ -915,6 +1040,7 @@ function methods(socket, client) {
       if (wanted) set.add(id)
       else set.delete(id)
       state.archived = [...set]
+      state.archivedAt[id] = Date.now()
       saveState()
       sessionsDirty = true
       broadcast({ event: 'sessions.changed', data: { at: Date.now() } })
@@ -955,6 +1081,7 @@ function methods(socket, client) {
       }
       sessions.delete(id)
       state.archived = state.archived.filter(value => value !== id)
+      delete state.archivedAt[id]
       state.pinned = state.pinned.filter(value => value !== id)
       delete state.titles[id]
       if (state.sessionSettings) delete state.sessionSettings[id]
@@ -973,13 +1100,13 @@ function methods(socket, client) {
       if (!id) return { error: 'no-session' }
       const patch = {}
       if (typeof params?.model === 'string' && params.model) patch.model = params.model
-      if (typeof params?.permission === 'string' && params.permission) patch.permission = params.permission
+      if (typeof params?.permission === 'string' && params.permission) {
+        patch.permission = params.permission
+        patch.permissionAt = Date.now()
+      }
       setSessionExtra(id, patch)
       const live = liveSessions.get(id)
-      if (live) {
-        if (patch.model) touchLive(id, { model: patch.model })
-        if (patch.permission) touchLive(id, { permission: patch.permission })
-      }
+      if (live && patch.model) touchLive(id, { model: patch.model })
       sessionsDirty = true
       broadcast({ event: 'sessions.changed', data: { at: Date.now() } })
       return { ...sessionExtras(id) }
@@ -1043,9 +1170,11 @@ function createSession(text, cwd, model, permission) {
   } catch (err) {
     return { error: `wake-failed: ${err.message}` }
   }
-  if (model || permission) {
-    setSessionExtra(id, { ...(model ? { model } : {}), ...(permission ? { permission } : {}) })
-  }
+  setSessionExtra(id, {
+    phone: true,
+    ...(model ? { model } : {}),
+    ...(permission ? { permission, permissionAt: Date.now() } : {}),
+  })
   waking.add(id)
   sessionsDirty = true
   broadcast({ event: 'session.status', data: { sessionId: id, status: 'working', waking: true } })
@@ -1065,7 +1194,7 @@ function wakeSession(id, text) {
   const extras = sessionExtras(id)
   const args = ['-p', text, '--resume', id]
   if (extras.model) args.push('--model', extras.model)
-  if (extras.permission) args.push('--permission-mode', extras.permission)
+  args.push('--permission-mode', sessionPermission(session))
   let child
   try {
     child = spawn(exe, args, {
@@ -1080,6 +1209,7 @@ function wakeSession(id, text) {
   }
   wakers.set(id, child)
   waking.add(id)
+  setSessionExtra(id, { phone: true })
   sessionsDirty = true
   broadcast({ event: 'session.status', data: { sessionId: id, status: 'working', waking: true } })
   const finish = () => {

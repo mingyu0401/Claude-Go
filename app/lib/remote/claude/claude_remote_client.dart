@@ -113,8 +113,8 @@ class ClaudeRemoteSession {
   final bool archived;
   final bool pinned;
 
-  /// The permission mode this task runs under (`default`, `acceptEdits`,
-  /// `plan`, `bypassPermissions`); empty until the computer says.
+  /// The permission mode this task runs under (`auto`, `default`,
+  /// `acceptEdits`, `plan`, `bypassPermissions`), as the computer has it.
   final String permission;
 
   /// What the model holds in context and the window it is measured against.

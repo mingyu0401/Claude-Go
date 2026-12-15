@@ -22,25 +22,27 @@ import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 import 'claude_remote_widgets.dart';
 
-/// Claude Code's permission modes, as this app says them.
+/// Claude Code's permission modes, with the desktop's own names and wording.
 String claudePermissionName(String mode) => switch (mode) {
-  'default' => '每次询问',
-  'acceptEdits' => '自动接受编辑',
-  'plan' => '只做计划',
-  'bypassPermissions' => '完全权限',
-  _ => '每次询问',
+  'auto' => '自动',
+  'default' => '手动',
+  'acceptEdits' => '接受编辑',
+  'plan' => '计划',
+  'bypassPermissions' => '绕过权限',
+  _ => mode.isEmpty ? '手动' : mode,
 };
 
 String claudePermissionHint(String mode) => switch (mode) {
-  'default' => '写文件、执行命令前都要你点一次。',
-  'acceptEdits' => '文件改动直接写入，命令仍要确认。',
-  'plan' => '只读地探索并给出计划，不改任何文件。',
-  'bypassPermissions' => '不再询问，命令与写入都直接执行。',
+  'auto' => 'Claude 处理权限决策 · 推荐',
+  'default' => '在进行更改之前始终询问',
+  'acceptEdits' => '自动接受所有文件编辑',
+  'plan' => '进行更改前先制定计划',
+  'bypassPermissions' => '接受所有权限',
   _ => '',
 };
 
-/// The modes a picker offers, loosest last.
-const claudePermissionModes = ['default', 'acceptEdits', 'plan', 'bypassPermissions'];
+/// The modes a picker offers, in the desktop menu's order.
+const claudePermissionModes = ['auto', 'default', 'acceptEdits', 'plan', 'bypassPermissions'];
 
 /// Whether the mode is looser than the ordinary one (the pill warns then).
 bool claudePermissionRisky(String mode) => mode == 'bypassPermissions' || mode == 'acceptEdits';
@@ -303,7 +305,7 @@ Future<void> showClaudePermissionSheet(
           Padding(
             padding: const EdgeInsets.fromLTRB(SheetTitleBar.inset, 10, SheetTitleBar.inset, 20),
             child: Text(
-              '改的是这台电脑上该任务的权限模式；下次从手机唤醒它时也照这个来。',
+              '选择会保存为该任务的权限模式，下次从手机唤醒它时照这个来；电脑上正在运行的任务以电脑端当前模式为准。',
               style: Theme.of(sheet).textTheme.bodySmall,
             ),
           ),
