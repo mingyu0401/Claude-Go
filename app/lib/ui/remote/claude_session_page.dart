@@ -475,7 +475,8 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
     try {
       await widget.client.answer(widget.session.id, question.callId, answers);
       if (!mounted) return;
-      setState(() => _session = _session.copyWith(clearQuestion: true));
+      // The card stays up with its picks until the transcript settles the
+      // question (the read below brings the result); only then does it go.
       unawaited(_load(initial: false));
     } on ClaudeRemoteException catch (error) {
       _toast('回答没有送达（${error.code}）。');

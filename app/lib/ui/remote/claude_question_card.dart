@@ -38,6 +38,11 @@ class _ClaudeQuestionCardState extends State<ClaudeQuestionCard> {
   late final List<bool> _customOpen = [for (final q in widget.question.questions) q.options.isEmpty];
   bool _sending = false;
 
+  /// Answered here: the card stays up (with the picks shown) until the
+  /// transcript settles the question, so the screen does not jump under the
+  /// finger while the answer travels.
+  bool _sent = false;
+
   @override
   void dispose() {
     for (final controller in _custom) {
@@ -46,7 +51,7 @@ class _ClaudeQuestionCardState extends State<ClaudeQuestionCard> {
     super.dispose();
   }
 
-  bool get _enabled => !_sending;
+  bool get _enabled => !_sending && !_sent;
 
   bool get _complete {
     for (var i = 0; i < widget.question.questions.length; i++) {
@@ -85,6 +90,7 @@ class _ClaudeQuestionCardState extends State<ClaudeQuestionCard> {
     ];
     try {
       await widget.onAnswer(answers);
+      if (mounted) setState(() => _sent = true);
     } finally {
       if (mounted) setState(() => _sending = false);
     }
@@ -106,7 +112,7 @@ class _ClaudeQuestionCardState extends State<ClaudeQuestionCard> {
                 dimension: 16,
                 child: CircularProgressIndicator(strokeWidth: 2, color: theme.colorScheme.onPrimary),
               )
-            : Text('提交', key: const ValueKey('submit')),
+            : Text(_sent ? '已提交' : '提交', key: const ValueKey('submit')),
       ),
     );
     return ChatCard(
@@ -119,14 +125,23 @@ class _ClaudeQuestionCardState extends State<ClaudeQuestionCard> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              if (!widget.question.askable)
+              if (!widget.question.askable && !_sent)
                 Padding(
                   padding: const EdgeInsets.only(bottom: 10),
                   child: Text(
                     '回答会作为你的下一条消息发给 Claude。',
                     style: theme.textTheme.bodySmall?.copyWith(color: DshColors.of(context).textTertiary),
                   ),
-                ),              for (var i = 0; i < questions.length; i++) ...[
+                ),
+              if (_sent)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 10),
+                  child: Text(
+                    '已提交，等电脑那边继续。',
+                    style: theme.textTheme.bodySmall?.copyWith(color: theme.colorScheme.primary),
+                  ),
+                ),
+              for (var i = 0; i < questions.length; i++) ...[
                 if (i > 0) const SizedBox(height: 24),
                 _QuestionBlock(
                   question: questions[i],

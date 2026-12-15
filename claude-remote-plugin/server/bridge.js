@@ -499,11 +499,10 @@ function sessionSummary(session) {
     archived: sessionArchived(session),
     pinned: state.pinned.includes(session.id),
     permission: sessionPermission(session),
-    question: session.question
+    question: session.question && !session.question.answeredAt
       ? {
           callId: session.question.callId,
-          at: session.question.at,
-          // Answered on the phone by the plugin: the plugin is waiting on it
+          at: session.question.at,          // Answered on the phone by the plugin: the plugin is waiting on it
           // right now. Otherwise the phone may still answer (as the person's
           // next message) when the task is live and no tool result exists.
           // A question can be answered on the phone whenever the task is live
@@ -1380,6 +1379,16 @@ function methods(socket, client) {
         if (question) lines.push(`"${question}"="${answer}"`)
       }
       if (!lines.length) return { error: 'empty' }
+      const session = sessions.get(id)
+      if (!session) return { error: 'no-session' }
+      // One answer per question: a second tap (the card may still be on screen
+      // while the first answer travels) must not send the words twice.
+      if (session.question && session.question.callId === callId && session.question.answeredAt) {
+        return { ok: true, duplicate: true }
+      }
+      if (session.question && session.question.callId === callId) session.question.answeredAt = Date.now()
+      sessionsDirty = true
+      broadcast({ event: 'sessions.changed', data: { at: Date.now() } })
       if (questionWaits.has(key)) {
         const result = `Your questions have been answered: ${lines.join(', ')}. You can now continue with these answers in mind.`
         questionAnswers.set(key, { result, cancelled: false, at: Date.now() })
@@ -1388,8 +1397,6 @@ function methods(socket, client) {
       // No plugin is waiting (the desktop window drew its own dialog, or an
       // older plugin is loaded): the answer goes in as the person's next
       // message — Claude Code settles a pending question with that message.
-      const session = sessions.get(id)
-      if (!session) return { error: 'no-session' }
       const text = `回答提问：${lines.map(line => line.replace(/^"|"$/g, '')).join('；')}`
       if (externalLive(id)) {
         const commandId = enqueueCommand(id, { type: 'prompt', text })
