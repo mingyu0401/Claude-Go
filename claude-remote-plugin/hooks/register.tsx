@@ -157,6 +157,45 @@ async function steerPrompt($: Engine, text: string): Promise<void> {
   await submitPrompt($, text)
 }
 
+/// A question for the person, asked on the phone. The card is drawn from the
+/// transcript (`session.question` in the bridge); this posts it as pending and
+/// waits for the answer the phone sends back. Null: no phone answered in time
+/// (or none is watching), so the desktop window's own dialog stays the way in.
+async function askPhone($: Engine, state: Active, e: any): Promise<string | null> {
+  const input = e.input && typeof e.input === 'object' ? e.input : {}
+  const questions = Array.isArray(input.questions) ? input.questions : []
+  if (!questions.length) return null
+  const result = await state.post('/live/ask', {
+    sessionId: state.sessionId,
+    callId: e.tool_use_id || '',
+    questions,
+  })
+  if (!result || !result.asked) return null
+  // While the person picks on the phone, the desktop window shows a status
+  // line instead of an empty-looking turn.
+  try {
+    $.ui.status('Claude Remote · 这个问题在手机上回答')
+  } catch {}
+  const deadline = Date.now() + 5 * 60 * 1000
+  while (Date.now() < deadline) {
+    await $.clock.sleep(700)
+    const answer = await state.post(`/live/answer?sessionId=${encodeURIComponent(state.sessionId)}&callId=${encodeURIComponent(e.tool_use_id || '')}`)
+    if (!answer) continue
+    if (typeof answer.result === 'string' && answer.result) {
+      try {
+        $.ui.status(undefined)
+      } catch {}
+      return answer.result
+    }
+    if (answer.cancelled) break
+  }
+  try {
+    $.ui.status(undefined)
+  } catch {}
+  await state.post('/live/answer', { sessionId: state.sessionId, callId: e.tool_use_id || '', cancel: true })
+  return null
+}
+
 async function markError($: Engine, message: string) {
   if (!active) return
   const failed = failedInfo(message)
@@ -373,8 +412,20 @@ export const register: Register = (on, options) => {
       })
     }
     try {
+      // A question for the person: the phone draws the card from the
+      // transcript while the call has no result. Only a call the phone itself
+      // parks is answered here; otherwise the desktop window's own dialog (or
+      // the phone, by typing) stays the way in.
+      if (e.tool === 'AskUserQuestion' && state) {
+        const answered = await askPhone($, state, e)
+        if (answered !== null) return { result: answered }
+      }
       return await next(e)
     } finally {
+      if (e.tool === 'AskUserQuestion' && state) {
+        // The turn moves on either way: the phone's card goes with it.
+        void state.post('/live/answer', { sessionId: state.sessionId, callId: e.tool_use_id || '', cancel: true })
+      }
       if (state && inTurn) {
         void state.post('/live/event', {
           type: 'tool.end',

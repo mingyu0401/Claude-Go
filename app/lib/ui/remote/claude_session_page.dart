@@ -52,6 +52,7 @@ import '../theme/app_icons.dart';
 import '../theme/theme.dart';
 import 'claude_media.dart';
 import 'claude_process.dart';
+import 'claude_question_card.dart';
 import 'claude_session_controls.dart';
 import 'claude_transcript.dart';
 
@@ -321,6 +322,10 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
         );
       });
       if (!_session.isWorking && _stopping) setState(() => _stopping = false);
+    } else if (name == 'sessions.changed') {
+      // The question's state (asked / answered) and the turn's own rows ride
+      // the session summary: read it again.
+      unawaited(_load(initial: false));
     }
   }
 
@@ -455,8 +460,23 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
     _ => code,
   };
 
-  Future<void> _stop() async {
-    if (_stopping) return;
+  /// The phone's answer to the question the task is waiting on.
+  Future<void> _answerQuestion(List<({String question, List<String> selected, String? custom})> answers) async {
+    final question = _session.question;
+    if (question == null) return;
+    try {
+      await widget.client.answer(widget.session.id, question.callId, answers);
+      if (!mounted) return;
+      setState(() => _session = _session.copyWith(question: null));
+      unawaited(_load(initial: false));
+    } on ClaudeRemoteException catch (error) {
+      _toast('回答没有送达（${error.code}）。');
+    } catch (_) {
+      _toast('回答没有送达，请重试。');
+    }
+  }
+
+  Future<void> _stop() async {    if (_stopping) return;
     setState(() => _stopping = true);
     try {
       await widget.client.abort(widget.session.id);
@@ -778,6 +798,15 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
                             ),
                           ),
                         ),
+                        if (_session.question case final question?)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: ClaudeQuestionCard(
+                              key: ValueKey('claude-question-${question.callId}'),
+                              question: question,
+                              onAnswer: _answerQuestion,
+                            ),
+                          ),
                         Composer(
                           controller: _input,
                           focusNode: _focus,

@@ -130,6 +130,7 @@ function emptySession(id, file) {
     model: '',
     permission: '',
     permissionAt: 0,
+    question: null,
     version: '',
     gitBranch: '',
     createdAt: 0,
@@ -314,6 +315,8 @@ function ingestLine(session, line) {
               break
             }
           }
+          // A question the person answered (here or on the phone) is settled.
+          if (session.question && session.question.callId === id) session.question = null
         } else if (block.type === 'text') {
           text += (text ? '\n' : '') + block.text
         } else if (block.type === 'image') {
@@ -356,6 +359,11 @@ function ingestLine(session, line) {
       if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
         pushMessage(session, { role: 'assistant', text: block.text, at, model: row.message?.model || '', usage: counted })
       } else if (block.type === 'tool_use') {
+        // AskUserQuestion parks the turn until the person picks an option; the
+        // phone draws the same question card while the call has no result.
+        if (block.name === 'AskUserQuestion' && block.id) {
+          session.question = { callId: block.id, input: block.input || {}, at }
+        }
         pushMessage(session, {
           role: 'tool',
           tool: block.name || 'tool',
@@ -491,6 +499,17 @@ function sessionSummary(session) {
     archived: sessionArchived(session),
     pinned: state.pinned.includes(session.id),
     permission: sessionPermission(session),
+    question: session.question
+      ? {
+          callId: session.question.callId,
+          at: session.question.at,
+          // Asked on the phone by the plugin: its answer is what unblocks the
+          // call. A question read from the transcript (the desktop window drew
+          // it) has no waiter here.
+          askable: questionWaits.has(`${session.id}|${session.question.callId}`),
+          questions: Array.isArray(session.question.input?.questions) ? session.question.input.questions : [],
+        }
+      : null,
     contextTokens: usage.tokens,
     contextWindow: usage.window,
   }
@@ -881,6 +900,10 @@ const waking = new Set()
 // The plugin's answer to the last command it took, per session (diagnostics).
 const commandResults = new Map()
 let commandSeq = 0
+// Questions the plugin handed to the phone (callId -> { result, cancelled, at }),
+// and the ones it is still waiting on.
+const questionAnswers = new Map()
+const questionWaits = new Set() // `${sessionId}|${callId}`
 
 function touchLive(sessionId, patch) {
   const previous = liveSessions.get(sessionId) || {
@@ -1322,6 +1345,29 @@ function methods(socket, client) {
       const started = await startWakeEngine(session)
       if (started.error) return { error: started.error }
       return { live: true, waking: true }
+    },
+    'session.answer'(params) {
+      // The phone picked options on a question the plugin parked for it: the
+      // result goes back in the shape Claude Code writes itself, and the
+      // plugin hands it to the tool call that is waiting.
+      const id = String(params?.sessionId || '')
+      const callId = String(params?.callId || '')
+      const key = `${id}|${callId}`
+      if (!questionWaits.has(key)) return { error: 'no-question' }
+      const questions = Array.isArray(params?.questions) ? params.questions : []
+      const lines = []
+      for (const entry of questions) {
+        if (!entry || typeof entry !== 'object') continue
+        const question = String(entry.question || '')
+        const picked = Array.isArray(entry.selected) ? entry.selected.map(String).filter(Boolean) : []
+        const custom = typeof entry.custom === 'string' ? entry.custom.trim() : ''
+        const answer = [...picked, ...(custom ? [custom] : [])].join(', ')
+        if (question) lines.push(`"${question}"="${answer}"`)
+      }
+      if (!lines.length) return { error: 'empty' }
+      const result = `Your questions have been answered: ${lines.join(', ')}. You can now continue with these answers in mind.`
+      questionAnswers.set(key, { result, cancelled: false, at: Date.now() })
+      return { ok: true }
     },
     'session.cancel'(params) {
       const id = String(params?.sessionId || '')
@@ -1992,8 +2038,52 @@ const control = http.createServer(async (req, res) => {
       touchLive(id, { status: liveSessions.get(id)?.status || 'idle' })
       return json(res, 200, { commands: takeCommands(id) })
     }
-    if (req.method === 'POST' && url.pathname === '/live/result') {
+    if (req.method === 'POST' && url.pathname === '/live/ask') {
+      // The plugin parks an AskUserQuestion for the phone: it is waiting on
+      // the card the phone draws (and answers) from the transcript.
       const body = JSON.parse((await readBody(req)) || '{}')
+      const id = String(body.sessionId || '')
+      const callId = String(body.callId || '')
+      if (!id) return json(res, 400, { error: 'missing sessionId' })
+      questionWaits.add(`${id}|${callId}`)
+      questionAnswers.delete(`${id}|${callId}`)
+      touchLive(id, { question: true })
+      sessionsDirty = true
+      broadcast({ event: 'session.status', data: { sessionId: id, question: true } })
+      return json(res, 200, { asked: true })
+    }
+    if (req.method === 'GET' && url.pathname === '/live/answer') {
+      const id = url.searchParams.get('sessionId') || ''
+      const callId = url.searchParams.get('callId') || ''
+      const key = `${id}|${callId}`
+      if (!questionWaits.has(key)) return json(res, 200, { result: '', cancelled: true })
+      const answer = questionAnswers.get(key)
+      if (!answer) return json(res, 200, { result: '', cancelled: false })
+      questionAnswers.delete(key)
+      questionWaits.delete(key)
+      sessionsDirty = true
+      broadcast({ event: 'sessions.changed', data: { at: Date.now() } })
+      return json(res, 200, { result: answer.result || '', cancelled: answer.cancelled === true })
+    }
+    if (req.method === 'POST' && url.pathname === '/live/answer') {
+      const body = JSON.parse((await readBody(req)) || '{}')
+      const id = String(body.sessionId || '')
+      const callId = String(body.callId || '')
+      const key = `${id}|${callId}`
+      if (body.cancel === true) {
+        questionWaits.delete(key)
+        sessionsDirty = true
+        broadcast({ event: 'sessions.changed', data: { at: Date.now() } })
+        return json(res, 200, { ok: true })
+      }
+      questionAnswers.set(key, {
+        result: typeof body.result === 'string' ? body.result : '',
+        cancelled: false,
+        at: Date.now(),
+      })
+      return json(res, 200, { ok: true })
+    }
+    if (req.method === 'POST' && url.pathname === '/live/result') {      const body = JSON.parse((await readBody(req)) || '{}')
       if (body.sessionId) {
         const result = {
           commandId: body.commandId,
@@ -2037,9 +2127,18 @@ control.on('error', err => {
 
 setInterval(() => {
   pruneLive()
-  // A phone command nobody answers (the plugin's window closed, the CLI went
-  // away) must not leave the phone's bubble waiting forever: after a minute it
-  // is reported as failed, which puts the words back in the composer.
+  // A question the person answers on the phone lands in its own answer queue;
+  // one the phone never answers must not keep the plugin waiting forever.
+  for (const key of [...questionWaits]) {
+    const answer = questionAnswers.get(key)
+    if (answer) {
+      if (Date.now() - answer.at > 10 * 60 * 1000) {
+        questionAnswers.delete(key)
+        questionWaits.delete(key)
+      }
+      continue
+    }
+  }
   for (const [sessionId, list] of [...commands]) {
     const stale = list.filter(command => Date.now() - command.at > 60000)
     if (!stale.length) continue

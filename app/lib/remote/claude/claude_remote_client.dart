@@ -89,6 +89,7 @@ class ClaudeRemoteSession {
     this.archived = false,
     this.pinned = false,
     this.permission = '',
+    this.question,
     this.contextTokens = 0,
     this.contextWindow = 0,
   });
@@ -126,6 +127,9 @@ class ClaudeRemoteSession {
   final int contextTokens;
   final int contextWindow;
 
+  /// An AskUserQuestion the task is waiting on (null: none).
+  final ClaudeRemoteQuestion? question;
+
   bool get isWorking => live && status == 'working';
   bool get isLive => live;
 
@@ -144,6 +148,7 @@ class ClaudeRemoteSession {
     bool? archived,
     bool? pinned,
     String? permission,
+    ClaudeRemoteQuestion? question,
     int? contextTokens,
     int? contextWindow,
   }) => ClaudeRemoteSession(
@@ -164,6 +169,7 @@ class ClaudeRemoteSession {
     archived: archived ?? this.archived,
     pinned: pinned ?? this.pinned,
     permission: permission ?? this.permission,
+    question: question ?? this.question,
     contextTokens: contextTokens ?? this.contextTokens,
     contextWindow: contextWindow ?? this.contextWindow,
   );
@@ -186,6 +192,7 @@ class ClaudeRemoteSession {
     archived: raw['archived'] == true,
     pinned: raw['pinned'] == true,
     permission: raw['permission'] as String? ?? '',
+    question: ClaudeRemoteQuestion.fromJson(raw['question']),
     contextTokens: (raw['contextTokens'] as num?)?.toInt() ?? 0,
     contextWindow: (raw['contextWindow'] as num?)?.toInt() ?? 0,
   );
@@ -283,6 +290,78 @@ class ClaudeRemoteModel {
     if (slash >= 0) short = short.substring(slash + 1);
     return short;
   }
+}
+
+/// One question an AskUserQuestion call asks, and whether the phone can answer
+/// it (the plugin parked the call for this phone) or only watch it.
+class ClaudeRemoteQuestion {
+  const ClaudeRemoteQuestion({
+    required this.callId,
+    required this.at,
+    required this.askable,
+    required this.questions,
+  });
+
+  final String callId;
+  final int at;
+
+  /// The plugin is waiting on this phone's answer.
+  final bool askable;
+  final List<ClaudeRemoteQuestionItem> questions;
+
+  static ClaudeRemoteQuestion? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    final callId = raw['callId'];
+    if (callId is! String || callId.isEmpty) return null;
+    return ClaudeRemoteQuestion(
+      callId: callId,
+      at: (raw['at'] as num?)?.toInt() ?? 0,
+      askable: raw['askable'] == true,
+      questions: [
+        for (final item in (raw['questions'] as List?) ?? const [])
+          if (item is Map) ?ClaudeRemoteQuestionItem.fromJson(item.cast<String, dynamic>()),
+      ],
+    );
+  }
+}
+
+class ClaudeRemoteQuestionItem {
+  const ClaudeRemoteQuestionItem({
+    required this.question,
+    this.header = '',
+    this.multiSelect = false,
+    this.options = const [],
+  });
+
+  final String question;
+  final String header;
+  final bool multiSelect;
+  final List<ClaudeRemoteQuestionOption> options;
+
+  static ClaudeRemoteQuestionItem? fromJson(Map<String, dynamic> raw) {
+    final question = raw['question'];
+    if (question is! String || question.trim().isEmpty) return null;
+    return ClaudeRemoteQuestionItem(
+      question: question,
+      header: raw['header'] as String? ?? '',
+      multiSelect: raw['multiSelect'] == true,
+      options: [
+        for (final option in (raw['options'] as List?) ?? const [])
+          if (option is Map && option['label'] is String)
+            ClaudeRemoteQuestionOption(
+              label: option['label'] as String,
+              description: option['description'] is String ? option['description'] as String : null,
+            ),
+      ],
+    );
+  }
+}
+
+class ClaudeRemoteQuestionOption {
+  const ClaudeRemoteQuestionOption({required this.label, this.description});
+
+  final String label;
+  final String? description;
 }
 
 class ClaudeRemoteCatalog {
@@ -685,6 +764,25 @@ class ClaudeRemoteClient {
 
   /// Starts the task on the computer if it is not live there already.
   Future<void> wake(String sessionId) => call('session.wake', {'sessionId': sessionId});
+
+  /// Answers a question the computer is waiting on, with each question's picked
+  /// option labels (and free text, where given).
+  Future<void> answer(
+    String sessionId,
+    String callId,
+    List<({String question, List<String> selected, String? custom})> answers,
+  ) => call('session.answer', {
+    'sessionId': sessionId,
+    'callId': callId,
+    'questions': [
+      for (final answer in answers)
+        {
+          'question': answer.question,
+          'selected': answer.selected,
+          if (answer.custom != null) 'custom': answer.custom,
+        },
+    ],
+  });
 
   Future<void> archive(String sessionId, {bool archived = true}) =>
       call('session.archive', {'sessionId': sessionId, 'archived': archived});
