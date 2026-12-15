@@ -264,6 +264,11 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     if (e.agent_id) return started
+    // A task the phone woke runs in the bridge's wake host engine, which the
+    // bridge already drives directly (prompt, abort over its own protocol).
+    // Registering it as a live session would make the bridge take it for a
+    // desktop window taking over and stop the very engine it just started.
+    if (await $.env.get('CLAUDE_REMOTE_WAKE_ENGINE')) return started
 
     const sessionId = e.session_id || (await $.session.id())
     const cwd = e.cwd || (await $.session.cwd())

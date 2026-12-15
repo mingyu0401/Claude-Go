@@ -1836,6 +1836,9 @@ function ensureWakeHost() {
       await wakeHostRequest('list', {}, 2500)
       return true
     } catch {}
+    // The host that once answered is gone: a new one may be started now (the
+    // "already spawned once" memo is only for the start-up race, not for ever).
+    wakeHostOnce = null
     // One host at a time, whatever started it: a bridge restarted while the
     // host is still coming up must not spawn a second one (the newcomer would
     // find the port taken and stand aside, losing the race either way).

@@ -110,6 +110,8 @@ function claudeExecutable() {
 // ----------------------------------------------------------------- engines
 
 const engines = new Map() // sessionId -> engine
+// Why an engine that just ran went away (diagnostics; the last one per task).
+const exited = new Map() // sessionId -> { code, error, at }
 let seq = 0
 
 function write(engine, message) {
@@ -237,6 +239,10 @@ const HOST_ONLY_ENV = [
 function engineEnv() {
   const env = { ...process.env, ...claudeEnv() }
   for (const key of HOST_ONLY_ENV) delete env[key]
+  // Tells the lan-remote plugin loaded inside the engine that the bridge is
+  // already driving this session through this host: it must not register the
+  // session as a desktop window (the bridge would stop the engine as a takeover).
+  env.CLAUDE_REMOTE_WAKE_ENGINE = '1'
   return env
 }
 
@@ -301,6 +307,10 @@ function startEngine(params) {
   child.on('exit', code => {
     if (engines.get(id) === engine) {
       engine.error = engine.error || `engine exited (${code})`
+      exited.set(id, { code, error: engine.error.slice(-400), at: Date.now() })
+      try {
+        fs.appendFileSync(path.join(os.tmpdir(), 'claude-remote-wake-host.log'), `${new Date().toISOString()} engine ${id} exited (${code}): ${engine.error.slice(-400)}\n`)
+      } catch {}
       engines.delete(id)
     }
   })
@@ -311,6 +321,9 @@ function startEngine(params) {
 function stopEngine(id) {
   const engine = engines.get(id)
   if (!engine) return false
+  try {
+    fs.appendFileSync(path.join(os.tmpdir(), 'claude-remote-wake-host.log'), `${new Date().toISOString()} stopEngine ${id}\n`)
+  } catch {}
   engines.delete(id)
   try {
     engine.child.kill()
@@ -329,7 +342,10 @@ function handle(request) {
       return { engines: [...engines.values()].filter(e => e.child.exitCode === null).map(status) }
     case 'status': {
       const engine = engines.get(id)
-      return { engine: engine && engine.child.exitCode === null ? status(engine) : null }
+      return {
+        engine: engine && engine.child.exitCode === null ? status(engine) : null,
+        exited: engine ? null : exited.get(id) || null,
+      }
     }
     case 'wake': {
       const started = startEngine(params)

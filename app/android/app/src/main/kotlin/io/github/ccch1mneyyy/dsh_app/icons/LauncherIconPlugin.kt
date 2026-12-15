@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Path
 import android.graphics.PathMeasure
+import android.graphics.RectF
 import android.graphics.drawable.AdaptiveIconDrawable
 import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
@@ -278,6 +279,7 @@ class LauncherIconPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
 
         /** The system's icon mask as a closed outline, x and y in 0…1. */
         private fun maskOutline(): List<Double>? = try {
+            if (isSquareMask()) return null
             val mask: Path = AdaptiveIconDrawable(ColorDrawable(0), ColorDrawable(0)).iconMask
             val measure = PathMeasure(mask, true)
             val length = measure.length
@@ -295,6 +297,28 @@ class LauncherIconPlugin : FlutterPlugin, MethodChannel.MethodCallHandler {
             }
         } catch (_: Exception) {
             null
+        }
+
+        /**
+         * Whether the system's icon mask is a plain square (`config_icon_mask` "M0,0h100v100h-100z",
+         * as ColorOS ships it): its launcher cuts icons to its own shape and the mask says nothing
+         * about it. An outline copied from such a mask would draw every icon square.
+         */
+        fun isSquareMask(): Boolean = try {
+            val mask: Path = AdaptiveIconDrawable(ColorDrawable(0), ColorDrawable(0)).iconMask
+            val bounds = RectF()
+            mask.computeBounds(bounds, true)
+            if (bounds.width() <= 0f || bounds.height() <= 0f) {
+                false
+            } else {
+                // A square covers its whole bounds: nothing is cut away from the bounding rect.
+                val full = Path().apply { addRect(bounds, Path.Direction.CW) }
+                val cut = Path()
+                val ok = cut.op(full, mask, Path.Op.DIFFERENCE)
+                ok && cut.isEmpty
+            }
+        } catch (_: Exception) {
+            false
         }
     }
 }

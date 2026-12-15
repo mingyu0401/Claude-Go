@@ -3,6 +3,9 @@ package io.github.ccch1mneyyy.dsh_app.launch
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.drawable.AdaptiveIconDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -154,8 +157,17 @@ object LaunchScreen {
             null
         } else {
             val bitmap = Bitmap.createBitmap(px, px, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
             drawable.setBounds(0, 0, px, px)
-            drawable.draw(Canvas(bitmap))
+            // A ROM whose adaptive-icon mask is a plain square (ColorOS): the drawable would be
+            // drawn square; cut it to the rounded square the app's own icon previews use.
+            if (drawable is AdaptiveIconDrawable && LauncherIconPlugin.isSquareMask()) {
+                val clip = Path()
+                val r = px * 0.32f
+                clip.addRoundRect(RectF(0f, 0f, px.toFloat(), px.toFloat()), r, r, Path.Direction.CW)
+                canvas.clipPath(clip)
+            }
+            drawable.draw(canvas)
             val buffer = ByteBuffer.allocate(bitmap.byteCount)
             bitmap.copyPixelsToBuffer(buffer)
             bitmap.recycle()
