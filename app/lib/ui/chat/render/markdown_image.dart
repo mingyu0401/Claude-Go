@@ -129,7 +129,14 @@ String imageDisplayName(String url) {
 /// outside the chat list (a previewed `.md` file; tests). Without one, the
 /// conversation open in the chat ([currentSessionProvider]) is used.
 class MarkdownImageScope extends InheritedWidget {
-  const MarkdownImageScope({super.key, required this.sessionId, this.baseDir, this.turn, required super.child});
+  const MarkdownImageScope({
+    super.key,
+    required this.sessionId,
+    this.baseDir,
+    this.turn,
+    this.reader,
+    required super.child,
+  });
 
   final String sessionId;
 
@@ -139,12 +146,18 @@ class MarkdownImageScope extends InheritedWidget {
   /// Null outside a chat turn: standalone file previews remain live.
   final int? turn;
 
+  /// Reads workspace images for a host without a DSH connection (Claude Remote).
+  final WorkspaceImageReader? reader;
+
   static MarkdownImageScope? maybeOf(BuildContext context) =>
       context.dependOnInheritedWidgetOfExactType<MarkdownImageScope>();
 
   @override
   bool updateShouldNotify(MarkdownImageScope oldWidget) =>
-      sessionId != oldWidget.sessionId || baseDir != oldWidget.baseDir || turn != oldWidget.turn;
+      sessionId != oldWidget.sessionId ||
+      baseDir != oldWidget.baseDir ||
+      turn != oldWidget.turn ||
+      reader != oldWidget.reader;
 }
 
 /// A single rendered Markdown body, never the entire chat or another reply.
@@ -453,9 +466,12 @@ class _MarkdownImageState extends ConsumerState<MarkdownImage> {
   String? _sessionId;
   String? _path;
   int? _turn;
+  WorkspaceImageReader? _scopeReader;
 
   CachedImageReader get _workspaceReader =>
       ref.read(_turn == null ? workspaceImageReaderProvider : turnWorkspaceImageReaderProvider(_turn!));
+
+  WorkspaceImageReader get _reader => _scopeReader ?? _workspaceReader;
 
   /// An image the connected engine serves itself: read with its cookie.
   String? _engineUrl;
@@ -505,6 +521,7 @@ class _MarkdownImageState extends ConsumerState<MarkdownImage> {
     _engineUrl = null;
     if (source is! WorkspaceImageSource) return;
     final scope = MarkdownImageScope.maybeOf(context);
+    _scopeReader = scope?.reader;
     final sessionId = scope?.sessionId ?? ref.read(currentSessionProvider);
     if (sessionId == null) {
       _sessionId = null;
@@ -523,7 +540,13 @@ class _MarkdownImageState extends ConsumerState<MarkdownImage> {
       local: local,
     );
     final turn = scope?.turn;
-    if (sessionId == _sessionId && path == _path && turn == _turn && (_future != null || _loaded != null)) return;
+    if (sessionId == _sessionId &&
+        path == _path &&
+        turn == _turn &&
+        _scopeReader == scope?.reader &&
+        (_future != null || _loaded != null)) {
+      return;
+    }
     _sessionId = sessionId;
     _path = path;
     _turn = turn;
@@ -540,11 +563,11 @@ class _MarkdownImageState extends ConsumerState<MarkdownImage> {
 
   void _load() {
     final engineUrl = _engineUrl;
-    final reader = engineUrl != null ? ref.read(engineImageReaderProvider) : _workspaceReader;
+    final reader = engineUrl != null ? ref.read(engineImageReaderProvider) : _reader;
     final sessionId = engineUrl != null ? '' : _sessionId!;
     final path = engineUrl ?? _path!;
     _error = null;
-    _loaded = reader.peek(sessionId, path);
+    _loaded = reader is CachedImageReader ? reader.peek(sessionId, path) : null;
     if (_loaded != null) {
       _future = null;
       return;
@@ -580,7 +603,10 @@ class _MarkdownImageState extends ConsumerState<MarkdownImage> {
         ref.read(engineImageReaderProvider).forget('', _engineUrl!);
         _load();
       } else if (source is WorkspaceImageSource && _sessionId != null && _path != null) {
-        _workspaceReader.forget(_sessionId!, _path!);
+        final reader = _scopeReader ?? _workspaceReader;
+        if (reader is CachedImageReader) {
+          reader.forget(_sessionId!, _path!);
+        }
         _load();
       } else if (source is WebImageSource) {
         PaintingBinding.instance.imageCache.evict(NetworkImage(source.url));
@@ -598,6 +624,41 @@ class _MarkdownImageState extends ConsumerState<MarkdownImage> {
     // including share and file actions.
     // They form their own gallery, separate from web/data images in this body.
     if (source is WorkspaceImageSource && sessionId != null && path != null) {
+      if (_scopeReader != null) {
+        final group = image == null
+            ? const <_MarkdownImageState>[]
+            : MarkdownGalleryScope._imagesOf(context)
+                  .where(
+                    (state) =>
+                        state._source is WorkspaceImageSource &&
+                        state._sessionId == sessionId &&
+                        identical(state._scopeReader, _scopeReader),
+                  )
+                  .toList();
+        final states = group.isEmpty ? [this] : group;
+        final initial = states.indexOf(this);
+        unawaited(
+          openPreview(
+            context,
+            ImageViewerPage.gallery(
+              images: [
+                for (final state in states)
+                  ViewerImage.lazy(
+                    name: imageDisplayName(state.widget.url),
+                    load: () async {
+                      final loaded = state._loaded ?? await state._reader.read(state._sessionId!, state._path!);
+                      if (loaded is RasterImage) return loaded.provider;
+                      if (loaded is SvgImageBytes) return MemoryImage(loaded.bytes);
+                      throw StateError('image-missing');
+                    },
+                  ),
+              ],
+              initial: initial < 0 ? 0 : initial,
+            ),
+          ),
+        );
+        return;
+      }
       final group = image == null
           ? <_MarkdownImageState>[] // Preserve the single large-image fallback.
           : MarkdownGalleryScope._imagesOf(context)

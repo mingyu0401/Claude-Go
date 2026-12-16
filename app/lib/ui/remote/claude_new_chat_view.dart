@@ -11,6 +11,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../l10n/l10n.dart';
 import '../../remote/claude/claude_remote_client.dart';
 import '../../state/claude_live_state.dart';
+import '../../state/draft_store.dart';
 import '../../state/hosts_state.dart';
 import '../../state/sessions_state.dart' show currentSessionProvider;
 import '../../state/settings_state.dart';
@@ -54,9 +55,25 @@ class _ClaudeNewChatViewState extends ConsumerState<ClaudeNewChatView> {
   /// A model picked by hand stays through workspace switches.
   bool _modelPicked = false;
 
+  String get _draftKey => 'claude-new:${widget.host.id}';
+
+  void _saveDraft() => ref.read(draftStoreProvider.notifier).save(_draftKey, _input.text, const []);
+
+  void _showDraft(ChatDraft? draft) {
+    final text = draft?.text ?? '';
+    _input.value = TextEditingValue(text: text, selection: TextSelection.collapsed(offset: text.length));
+  }
+
   @override
   void initState() {
     super.initState();
+    _showDraft(ref.read(draftStoreProvider).drafts[_draftKey]);
+    _input.addListener(_saveDraft);
+    ref.listenManual(draftStoreProvider.select((s) => s.loaded), (_, loaded) {
+      if (loaded && mounted && _input.text.isEmpty) {
+        setState(() => _showDraft(ref.read(draftStoreProvider).drafts[_draftKey]));
+      }
+    });
     _cwd = ref.read(claudeNewChatCwdProvider) ?? '';
     if (_cwd.isEmpty) _cwd = _recentWorkspace();
     final defaults = _workspaceDefaults(_cwd);
@@ -67,6 +84,8 @@ class _ClaudeNewChatViewState extends ConsumerState<ClaudeNewChatView> {
 
   @override
   void dispose() {
+    _input.removeListener(_saveDraft);
+    unawaited(ref.read(draftStoreProvider.notifier).flush());
     _input.dispose();
     _focus.dispose();
     super.dispose();
@@ -136,6 +155,7 @@ class _ClaudeNewChatViewState extends ConsumerState<ClaudeNewChatView> {
       if (!mounted) return;
       if (id.isEmpty) throw ClaudeRemoteException('no-session');
       _input.clear();
+      _saveDraft();
       ref.read(currentSessionProvider.notifier).select(id);
       await ref.read(claudeLiveProvider(widget.host.id).notifier).refresh();
     } on ClaudeRemoteException catch (error) {

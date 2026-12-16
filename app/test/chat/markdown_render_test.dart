@@ -204,6 +204,26 @@ void main() {
   });
 
   group('workspace images', () {
+    testWidgets('a scope reader serves Claude Remote images without a DSH connection', (tester) async {
+      final fallback = _FakeReader(error: const ArtifactError('offline'));
+      final scoped = _FakeReader(image: RasterImage(MemoryImage(tinyPng)));
+      await tester.pumpWidget(
+        testApp(
+          MarkdownImageScope(
+            sessionId: 'claude-1',
+            baseDir: r'C:\work',
+            reader: CachedImageReader(scoped),
+            child: _reply('![shot](.claude/footer-desktop.png)'),
+          ),
+          overrides: _imageOverrides(fallback),
+        ),
+      );
+      await tester.pump();
+      expect(fallback.calls, isEmpty);
+      expect(scoped.calls, [('claude-1', '.claude/footer-desktop.png')]);
+      expect(find.byType(Image), findsOneWidget);
+    });
+
     testWidgets('a relative image is read through the workspace reader, once', (tester) async {
       final provider = MemoryImage(tinyPng);
       final reader = _FakeReader(image: RasterImage(provider));

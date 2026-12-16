@@ -1088,14 +1088,14 @@ function stopEngine(engine) {
 /// engine — but an engine in the middle of a turn finishes that turn first.
 /// Killing it mid-turn (what opening the task in the desktop window does) cut
 /// the reply off: the transcript got an "interrupted tool call" and the phone
-/// never saw an answer. Once the turn is over (engine idle or gone), or after
-/// a while, the engine is stopped as before.
-const retireLater = new Map() // sessionId -> first asked at
+/// never saw an answer. Once the turn is over (engine idle or gone) the engine
+/// is stopped as before; a long-running turn is never cut off by a timeout.
+const retireLater = new Set() // sessionIds whose engine should stop once idle
 function retireEngine(id) {
   const engine = ownEngine(id)
   if (!engine) return
   if (engine.status === 'working') {
-    if (!retireLater.has(id)) retireLater.set(id, Date.now())
+    retireLater.add(id)
     return
   }
   retireLater.delete(id)
@@ -1103,11 +1103,15 @@ function retireEngine(id) {
 }
 
 function sweepRetiredEngines() {
-  for (const [id, at] of [...retireLater]) {
+  for (const id of [...retireLater]) {
     const engine = ownEngine(id)
-    if (engine && engine.status === 'working' && Date.now() - at < 15 * 60 * 1000) continue
+    if (!engine) {
+      retireLater.delete(id)
+      continue
+    }
+    if (engine.status === 'working') continue
     retireLater.delete(id)
-    if (engine) stopEngine(engine)
+    stopEngine(engine)
   }
 }
 
@@ -1443,6 +1447,26 @@ function methods(socket, client) {
       }
       if (!text) return { error: 'empty' }
       const mode = ['now', 'steer', 'queue', 'interrupt'].includes(params?.mode) ? params.mode : 'now'
+      // A turn already running in the bridge's own engine keeps the message:
+      // handing it to the desktop session at the same time would put two
+      // engines on one transcript.
+      const running = ownEngine(id)
+      if (running && running.status === 'working') {
+        if (mode === 'interrupt') wakeSessionInterrupt(id)
+        try {
+          await wakeHostRequest('prompt', {
+            sessionId: id,
+            text,
+            cwd: running.cwd,
+            model: running.model,
+            effort: running.effort,
+            permission: sessionPermission(sessions.get(id)),
+          })
+          return { queued: true, commandId: '', waking: false }
+        } catch (err) {
+          return { error: `wake-failed: ${err.message}` }
+        }
+      }
       // A task running in Claude Desktop is handed the words through the
       // plugin's command queue, so they land in the window the person is
       // watching. A bridge engine of our own for the same task is stood down:
@@ -1459,6 +1483,8 @@ function methods(socket, client) {
         return { queued: true, commandId }
       }      const live = liveSessions.get(id)
       if (live) {
+        const engine = ownEngine(id)
+        if (engine && engine.status !== 'working') retireEngine(id)
         let commandId
         if (mode === 'interrupt') {
           enqueueCommand(id, { type: 'abort' })
@@ -1568,7 +1594,12 @@ function methods(socket, client) {
     },
     'session.abort'(params) {
       const id = String(params?.sessionId || '')
-      if (!liveSessions.has(id) && ownEngine(id)) {
+      const engine = ownEngine(id)
+      if (engine && engine.status === 'working') {
+        wakeSessionInterrupt(id)
+        return { queued: true, commandId: '' }
+      }
+      if (!liveSessions.has(id) && engine) {
         wakeSessionInterrupt(id)
         return { queued: true, commandId: '' }
       }
@@ -1977,6 +2008,21 @@ function wakeSessionInterrupt(sessionId) {
 // Engines the host reports, mirrored into live state (see liveOf).
 const wakeHostEngines = new Map() // sessionId -> { live, status, currentTool, cwd, model, effort, lastSeen }
 
+function announceLiveStatus(sessionId) {
+  const live = liveOf(sessionId)
+  broadcast({
+    event: 'session.status',
+    data: {
+      sessionId,
+      status: live ? live.status : 'offline',
+      live: Boolean(live),
+      currentTool: live?.currentTool ?? '',
+      waking: waking.has(sessionId),
+    },
+  })
+  sessionsDirty = true
+}
+
 async function refreshWakeHostEngines() {
   try {
     const result = await wakeHostRequest('list', {}, 3000)
@@ -1984,7 +2030,18 @@ async function refreshWakeHostEngines() {
     for (const engine of result.engines || []) {
       if (!engine || !engine.sessionId) continue
       seen.add(engine.sessionId)
+      const previous = wakeHostEngines.get(engine.sessionId)
       wakeHostEngines.set(engine.sessionId, engine)
+      if (
+        !previous ||
+        previous.live !== engine.live ||
+        previous.status !== engine.status ||
+        (previous.currentTool || '') !== (engine.currentTool || '')
+      ) {
+        // Phone drawer's busy dot follows these changes without waiting for its
+        // next list poll.
+        announceLiveStatus(engine.sessionId)
+      }
       if (!engine.live) continue
       const record = sessions.get(engine.sessionId)
       if (record) {
@@ -2001,7 +2058,10 @@ async function refreshWakeHostEngines() {
       }
     }
     for (const id of [...wakeHostEngines.keys()]) {
-      if (!seen.has(id)) wakeHostEngines.delete(id)
+      if (!seen.has(id)) {
+        wakeHostEngines.delete(id)
+        announceLiveStatus(id)
+      }
     }
   } catch {}
 }

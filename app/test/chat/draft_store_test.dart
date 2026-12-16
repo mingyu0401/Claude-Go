@@ -1,5 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:dsh_app/state/attachments.dart';
 import 'package:dsh_app/state/draft_store.dart';
@@ -21,8 +23,13 @@ import 'support/composer_fakes.dart';
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
-  test('only text survives a provider scope restart; empty slots are deleted', () async {
-    var container = ProviderContainer();
+  test('text and attachments survive a provider scope restart; empty slots are deleted', () async {
+    final dir = await Directory.systemTemp.createTemp('draft_store_test');
+    addTearDown(() async {
+      if (await dir.exists()) await dir.delete(recursive: true);
+    });
+    final overrides = [draftAttachmentDirectoryProvider.overrideWithValue(() async => dir)];
+    var container = ProviderContainer(overrides: overrides);
     var store = container.read(draftStoreProvider.notifier);
     final image = DraftAttachment.sniff('图片.png', tinyPng);
     store.save('a', 'A 草稿', [image]);
@@ -30,13 +37,40 @@ void main() {
     store.clear('b');
     await store.flush();
     container.dispose();
-    container = ProviderContainer();
+    container = ProviderContainer(overrides: overrides);
     store = container.read(draftStoreProvider.notifier);
     await store.flush();
     final drafts = container.read(draftStoreProvider).drafts;
     expect(drafts['a']!.text, 'A 草稿');
-    expect(drafts['a']!.attachments, isEmpty);
+    expect(drafts['a']!.attachments.map((a) => a.name), ['图片.png']);
+    expect(drafts['a']!.attachments.single.bytes, tinyPng);
+    expect(drafts['a']!.attachments.single.mediaType, 'image/png');
     expect(drafts.containsKey('b'), isFalse);
+    container.dispose();
+  });
+
+  test('attachment-only drafts survive and clearing releases their files', () async {
+    final dir = await Directory.systemTemp.createTemp('draft_attachment_only_test');
+    addTearDown(() async {
+      if (await dir.exists()) await dir.delete(recursive: true);
+    });
+    final overrides = [draftAttachmentDirectoryProvider.overrideWithValue(() async => dir)];
+    var container = ProviderContainer(overrides: overrides);
+    var store = container.read(draftStoreProvider.notifier);
+    store.save('file', '', [DraftAttachment(name: 'notes.txt', bytes: Uint8List.fromList(utf8.encode('hello')))]);
+    await store.flush();
+    container.dispose();
+    container = ProviderContainer(overrides: overrides);
+    store = container.read(draftStoreProvider.notifier);
+    await store.flush();
+    final draft = container.read(draftStoreProvider).drafts['file'];
+    expect(draft?.text, isEmpty);
+    expect(draft?.attachments.single.name, 'notes.txt');
+    expect(utf8.decode(draft!.attachments.single.bytes), 'hello');
+    store.clear('file');
+    await store.flush();
+    final root = Directory('${dir.path}${Platform.pathSeparator}draft_attachments');
+    expect(root.listSync(), isEmpty);
     container.dispose();
   });
 

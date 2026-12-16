@@ -22,6 +22,7 @@ import '../../state/attachments.dart';
 import '../../state/chat_state.dart' show PendingPrompt, SendMode;
 import '../../state/claude_live_state.dart';
 import '../../state/composer_quote.dart';
+import '../../state/draft_store.dart';
 import '../../state/settings_state.dart';
 import '../../state/sessions_state.dart' show currentSessionProvider;
 import '../../state/voice_state.dart';
@@ -29,6 +30,7 @@ import '../chat/chat_header.dart';
 import '../chat/chat_rows.dart';
 import '../chat/composer.dart';
 import '../chat/dsh_ui/dsh_ui.dart';
+import '../chat/render/markdown_image.dart' show CachedImageReader, MarkdownImageScope;
 import '../chat/voice/voice_controller.dart';
 import '../chat/widgets/assistant_message.dart';
 import '../chat/widgets/attachments.dart';
@@ -115,6 +117,10 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
   List<DraftAttachment> _drafts = const [];
 
   String get _quoteKey => 'claude:${widget.session.id}';
+  String get _draftKey => 'claude-draft:${widget.host.id}:${widget.session.id}';
+
+  late final DraftStore _draftStore;
+  late final CachedImageReader _imageReader;
 
   /// The pictures each message carries, by seq (a transcript line names them;
   /// the row draws them).
@@ -126,6 +132,15 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
   @override
   void initState() {
     super.initState();
+    _draftStore = ref.read(draftStoreProvider.notifier);
+    _imageReader = CachedImageReader(ClaudeRemoteImageReader(widget.client, widget.session.id));
+    _showDraft(ref.read(draftStoreProvider).drafts[_draftKey]);
+    _input.addListener(_saveDraft);
+    ref.listenManual(draftStoreProvider.select((s) => s.loaded), (_, loaded) {
+      if (loaded && mounted && _input.text.isEmpty && _drafts.isEmpty) {
+        setState(() => _showDraft(ref.read(draftStoreProvider).drafts[_draftKey]));
+      }
+    });
     _voice = VoiceInputController(
       input: _input,
       bridge: ref.read(voiceBridgeProvider),
@@ -147,6 +162,14 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
     // computer when it is not live there; already-live tasks are left alone.
     unawaited(widget.client.wake(widget.session.id).then<void>((_) {}, onError: (_) {}));
     _timer = Timer.periodic(const Duration(seconds: 3), (_) => unawaited(_load(initial: false)));
+  }
+
+  void _saveDraft() => _draftStore.save(_draftKey, _input.text, _drafts);
+
+  void _showDraft(ChatDraft? draft) {
+    _drafts = draft?.attachments ?? const [];
+    final text = draft?.text ?? '';
+    _input.value = TextEditingValue(text: text, selection: TextSelection.collapsed(offset: text.length));
   }
 
   /// The models the computer has run. A failure leaves the picker with what
@@ -202,6 +225,8 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
 
   @override
   void dispose() {
+    _input.removeListener(_saveDraft);
+    unawaited(_draftStore.flush());
     _timer?.cancel();
     unawaited(_events?.cancel());
     _voice.dispose();
@@ -428,6 +453,7 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
       _input.clear();
       _drafts = const [];
     });
+    _saveDraft();
     ref.read(composerQuoteProvider.notifier).clear(_quoteKey);
     _focus.requestFocus();
     try {
@@ -543,8 +569,12 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
     final commandId = _commandIds[prompt.requestId];
     if (commandId == null) {
       // The bridge has not taken it yet: drop it here and give the words back.
-      setState(() => _pending.removeWhere((p) => p.requestId == prompt.requestId));
-      if (_input.text.trim().isEmpty && prompt.text.isNotEmpty) _input.text = prompt.text;
+      setState(() {
+        _pending.removeWhere((p) => p.requestId == prompt.requestId);
+        if (_input.text.trim().isEmpty && prompt.text.isNotEmpty) _input.text = prompt.text;
+        if (_drafts.isEmpty && prompt.attachments.isNotEmpty) _drafts = prompt.attachments;
+      });
+      _saveDraft();
       return;
     }
     try {
@@ -560,6 +590,7 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
         if (_drafts.isEmpty && prompt.attachments.isNotEmpty) _drafts = prompt.attachments;
       });
       _commandIds.remove(prompt.requestId);
+      _saveDraft();
       _focus.requestFocus();
     } on ClaudeRemoteException {
       _toast('撤回失败，请重试。');
@@ -606,11 +637,13 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
     }
     if (accepted.isEmpty) return;
     setState(() => _drafts = [..._drafts, ...accepted]);
+    _saveDraft();
     if (picked.problem != null) _toast(picked.problem!);
   }
 
   void _removeDraft(DraftAttachment draft) {
     setState(() => _drafts = [..._drafts.where((d) => d.id != draft.id)]);
+    _saveDraft();
   }
 
   /// 编辑后重发: the task's history cannot be truncated (Claude Desktop has no
@@ -684,8 +717,12 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
             id: _Slot.body,
             child: Padding(
               padding: EdgeInsets.only(top: headerHeight),
-              child: _BodyTextScale(
-                child: _ClaudeMessageList(
+              child: MarkdownImageScope(
+                sessionId: _session.id,
+                baseDir: _session.cwd,
+                reader: _imageReader,
+                child: _BodyTextScale(
+                  child: _ClaudeMessageList(
                   frameKey: _session.id,
                   rows: rows,
                   scrolledUnder: _scrolledUnder,
@@ -699,6 +736,7 @@ class _ClaudeSessionPageState extends ConsumerState<ClaudeSessionPage> {
                           message: _error ?? '在电脑上的 Claude Desktop 里继续，或在这里发第一条消息。',
                         ),
                   buildRow: _rowWidget,
+                ),
                 ),
               ),
             ),

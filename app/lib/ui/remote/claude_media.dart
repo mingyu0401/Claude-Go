@@ -11,6 +11,8 @@ import 'package:flutter/material.dart';
 
 import '../../media/gallery.dart' show imageProviderBytes;
 import '../../remote/claude/claude_remote_client.dart';
+import '../../state/artifact_files.dart' show ArtifactError;
+import '../chat/render/markdown_image.dart' show LoadedImage, RasterImage, WorkspaceImageReader;
 import '../chat/widgets/attachments.dart' show openAttachmentGallery;
 import '../chat/widgets/image_actions.dart' show showImageActions;
 import '../chat/widgets/image_gallery.dart' show ViewerImage;
@@ -24,6 +26,23 @@ final _cache = <String, Future<Uint8List?>>{};
 Future<Uint8List?> claudeImageBytes(ClaudeRemoteClient client, String sessionId, String path) {
   final key = '${client.hostInfo['id'] ?? ''}|$sessionId|$path';
   return _cache.putIfAbsent(key, () => client.media(sessionId, path));
+}
+
+/// Reads a picture a Claude transcript's Markdown refers to (a workspace file
+/// on the computer) through the bridge, so replies render their images without
+/// a DSH connection.
+class ClaudeRemoteImageReader implements WorkspaceImageReader {
+  const ClaudeRemoteImageReader(this.client, this.sessionId);
+
+  final ClaudeRemoteClient client;
+  final String sessionId;
+
+  @override
+  Future<LoadedImage> read(String sessionId, String path) async {
+    final bytes = await client.media(this.sessionId, path);
+    if (bytes == null || bytes.isEmpty) throw const ArtifactError('workspace-file/not-found');
+    return RasterImage(MemoryImage(bytes));
+  }
 }
 
 /// The images of one message, right-aligned above its bubble like the chat's
