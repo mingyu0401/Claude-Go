@@ -1018,12 +1018,25 @@ function liveRegistry() {
 /// What the bridge knows about a task being live: the plugin's registration
 /// first, then an engine the wake host runs for it, then the CLI's own registry.
 function liveOf(sessionId) {
+  const engine = wakeHostEngines.get(sessionId)
+  // An engine still finishing the phone's turn (the desktop window opened the
+  // task meanwhile) is what is actually working: say so until the turn ends.
+  if (engine && engine.live && engine.status === 'working') {
+    return {
+      status: 'working',
+      currentTool: engine.currentTool || '',
+      turnId: '',
+      cwd: engine.cwd,
+      model: engine.model || '',
+      title: '',
+      lastSeen: engine.lastSeen || Date.now(),
+    }
+  }
   const plugin = liveSessions.get(sessionId)
   if (plugin) return plugin
-  const engine = wakeHostEngines.get(sessionId)
   if (engine && engine.live) {
     return {
-      status: engine.status === 'working' ? 'working' : 'idle',
+      status: 'idle',
       currentTool: engine.currentTool || '',
       turnId: '',
       cwd: engine.cwd,
@@ -1069,6 +1082,33 @@ function stopEngine(engine) {
   wakeHostEngines.delete(engine.sessionId || engine.id)
   waking.delete(engine.sessionId || engine.id)
   void wakeHostRequest('stop', { sessionId: engine.sessionId || engine.id }).catch(() => {})
+}
+
+/// The desktop window has taken a task over from the phone's engine: stop the
+/// engine — but an engine in the middle of a turn finishes that turn first.
+/// Killing it mid-turn (what opening the task in the desktop window does) cut
+/// the reply off: the transcript got an "interrupted tool call" and the phone
+/// never saw an answer. Once the turn is over (engine idle or gone), or after
+/// a while, the engine is stopped as before.
+const retireLater = new Map() // sessionId -> first asked at
+function retireEngine(id) {
+  const engine = ownEngine(id)
+  if (!engine) return
+  if (engine.status === 'working') {
+    if (!retireLater.has(id)) retireLater.set(id, Date.now())
+    return
+  }
+  retireLater.delete(id)
+  stopEngine(engine)
+}
+
+function sweepRetiredEngines() {
+  for (const [id, at] of [...retireLater]) {
+    const engine = ownEngine(id)
+    if (engine && engine.status === 'working' && Date.now() - at < 15 * 60 * 1000) continue
+    retireLater.delete(id)
+    if (engine) stopEngine(engine)
+  }
 }
 
 /// A task the phone starts while Claude Desktop is open: the desktop's own
@@ -1408,7 +1448,7 @@ function methods(socket, client) {
       // watching. A bridge engine of our own for the same task is stood down:
       // two engines on one transcript desync the computer's window.
       if (externalLive(id)) {
-        stopEngine(ownEngine(id))
+        retireEngine(id)
         let commandId
         if (mode === 'interrupt') {
           enqueueCommand(id, { type: 'abort' })
@@ -2252,7 +2292,7 @@ const control = http.createServer(async (req, res) => {
       })
       // The desktop app took this task over: a wake engine of ours would only
       // write the same transcript behind its back.
-      stopEngine(ownEngine(id))
+      retireEngine(id)
       return json(res, 200, { ok: true, pairCode, pairUri: pairUri(pairCode) })
     }
     if (req.method === 'POST' && url.pathname === '/live/event') {
@@ -2419,6 +2459,7 @@ setInterval(() => {
   // and a host that went away comes back with the next tick.
   void ensureWakeHost()
   void refreshWakeHostEngines()
+  sweepRetiredEngines()
   // Tail the transcripts of live sessions so the phone sees new turns stream in.
   for (const [id, live] of liveSessions) {
     const session = sessions.get(id)
