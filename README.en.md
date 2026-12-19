@@ -8,10 +8,11 @@ Claude Go is an Android client for remotely working with **Claude Desktop** on y
 
 After installing [`claude-remote-plugin`](claude-remote-plugin/README.md) in Claude Desktop on your computer, your phone can:
 
-- see every Claude task's live status, conversation and tool calls in real time;
+- see every Claude task's live status, conversation, tool calls and turn progress in real time, with step titles matching the desktop;
 - send prompts to a task, steer a running turn, or stop it; messaging a task that is not running wakes it again in its own workspace;
-- pick the model and the permission mode (Auto / Manual / Accept edits / Plan / Bypass permissions), with each task's permission mode kept in sync with the desktop;
-- view images referenced in transcripts and send pictures or files as attachments.
+- create tasks from the phone: they are started natively by Claude Desktop and appear in its sidebar right away, with the permission mode, model and effort kept in sync with the desktop;
+- answer Claude's question cards from the phone, and pick the model, effort and permission mode (Auto / Manual / Accept edits / Plan / Bypass permissions);
+- view images referenced in transcripts, send pictures or files as attachments, and keep drafts saved automatically.
 
 It also keeps the upstream dsh-Go local engine, remote hosts, phone control, plugin market, tavern and desktop pets; see the [user guide](docs/guide/README.md) (Chinese).
 
@@ -69,6 +70,6 @@ This software is provided “as is”, without warranty of accuracy or availabil
 
 ## License and credits
 
-Released under [AGPL-3.0](LICENSE) (`sdk/` and `examples/` are MIT). Forked from [dsh-Go](https://github.com/ccch1mneyyy/dsh-go) by [ccch1mneyyy](https://github.com/ccch1mneyyy), built on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). When republishing based on this project, credit this repository and the upstream repository and retain the copyright, license and modification notices. The DSH Go name, marks and the Deepy / Whale girl characters are outside the AGPL grant; this fork uses `Claude Go` as its app name. See [ASSETS.md](ASSETS.md) for asset terms and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party components.
+Open-sourced under [AGPL-3.0](LICENSE) (`sdk/` and `examples/` are MIT). Forked from [dsh-Go](https://github.com/ccch1mneyyy/dsh-go) by [ccch1mneyyy](https://github.com/ccch1mneyyy), built on [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness). When republishing based on this project, credit this repository and the upstream repository and retain the copyright, license and modification notices. The DSH Go name, marks and the Deepy / Whale girl characters are outside the AGPL grant; this fork uses `Claude Go` as its app name. See [ASSETS.md](ASSETS.md) for asset terms and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party components.
 
 Claude Go is a community fork, not affiliated with or endorsed by DeepSeek or Anthropic; Claude, DeepSeek and their marks belong to their respective owners.

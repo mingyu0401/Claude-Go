@@ -8,10 +8,11 @@ Claude Go 是 **Claude Desktop** 的 Android 局域网远程客户端，fork 自
 
 在电脑的 Claude Desktop 里安装 [`claude-remote-plugin`](claude-remote-plugin/README.md) 后，手机可以：
 
-- 实时查看电脑上每个 Claude 任务的运行状态、对话内容与工具调用；
+- 实时查看电脑上每个 Claude 任务的运行状态、对话内容、工具调用与回合进度，步骤文字与电脑端一致；
 - 向任务继续发消息、插话或停止当前回合；任务未在电脑上运行时，发消息会在它自己的工作区重新唤醒它；
-- 选择模型与权限模式（自动 / 手动 / 接受编辑 / 计划 / 绕过权限），每个任务的权限模式与桌面端同步；
-- 查看转录里的图片，并以图片或文件形式发送附件。
+- 在手机上新建任务：任务由 Claude Desktop 原生创建并实时出现在电脑侧栏，权限模式、模型与思考强度与桌面端一致；
+- 在手机上回答 Claude 的提问卡片，选择模型、思考强度与权限模式（自动 / 手动 / 接受编辑 / 计划 / 绕过权限）；
+- 查看转录里的图片，以图片或文件形式发送附件，草稿自动保存。
 
 同时保留上游 dsh-Go 的本机运行环境、远程主机、手机操控、插件市场、酒馆与桌宠等功能，见[使用指南](docs/guide/README.md)。
 
@@ -69,6 +70,6 @@ DSH_BETA_TOKEN_FILE= bash tooling/build-apk.sh -f arm64 --no-companion
 
 ## 授权与致谢
 
-本项目以 [AGPL-3.0](LICENSE) 发布（`sdk/`、`examples/` 为 MIT），源自 [dsh-Go](https://github.com/ccch1mneyyy/dsh-go)（作者 [ccch1mneyyy](https://github.com/ccch1mneyyy)），基于 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)。基于本项目再发布时，请标注本仓库与上游仓库，并保留版权、许可与修改声明。DSH Go 的名称、标识及 Deepy、鲸娘形象不在 AGPL 授权范围内，本分支使用 `Claude Go` 作为应用名；素材条款见 [ASSETS.md](ASSETS.md)，第三方组件条款见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+本项目以 [AGPL-3.0](LICENSE) 协议开源发布（`sdk/`、`examples/` 为 MIT），源自 [dsh-Go](https://github.com/ccch1mneyyy/dsh-go)（作者 [ccch1mneyyy](https://github.com/ccch1mneyyy)），基于 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness)。基于本项目再发布时，请标注本仓库与上游仓库，并保留版权、许可与修改声明。DSH Go 的名称、标识及 Deepy、鲸娘形象不在 AGPL 授权范围内，本分支使用 `Claude Go` 作为应用名；素材条款见 [ASSETS.md](ASSETS.md)，第三方组件条款见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 Claude Go 是社区分支，与 DeepSeek 及 Anthropic 均无关联；Claude、DeepSeek 等名称与标识归各自所有者所有。
