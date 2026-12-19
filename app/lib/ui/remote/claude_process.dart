@@ -505,8 +505,11 @@ String _processTitle(TurnProcessRow row, List<_ProcessEntry> entries, List<_Plan
       return (verb: '写入', target: name);
     case 'Edit' || 'edit' || 'str_replace_editor' || 'MultiEdit':
       final name = basename('file_path');
-      return (verb: '编辑', target: name);
+      final changes = _editChanges(args);
+      return (verb: '已编辑', target: changes.isEmpty ? name : '$name $changes');
     case 'Bash' || 'bash' || 'PowerShell' || 'powershell':
+      final description = text('description');
+      if (description.isNotEmpty) return (verb: description, target: '');
       final command = text('command');
       return (verb: command.isEmpty ? item.name : command.split('\n').first, target: '');
     case 'Glob' || 'glob':
@@ -535,6 +538,48 @@ String _processTitle(TurnProcessRow row, List<_ProcessEntry> entries, List<_Plan
     }
   }
   return (verb: item.name, target: '');
+}
+
+/// The desktop's "+a -d" after an edit: lines added and removed, over the
+/// edit's strings or a MultiEdit's list of them.
+String _editChanges(Map<String, Object?>? args) {
+  if (args == null) return '';
+  var added = 0;
+  var removed = 0;
+  void count(Object? oldValue, Object? newValue) {
+    final before = oldValue is String && oldValue.isNotEmpty ? oldValue.split('\n') : const <String>[];
+    final after = newValue is String && newValue.isNotEmpty ? newValue.split('\n') : const <String>[];
+    final common = _commonLines(before, after);
+    added += after.length - common;
+    removed += before.length - common;
+  }
+
+  count(args['old_string'], args['new_string']);
+  final edits = args['edits'];
+  if (edits is List) {
+    for (final edit in edits) {
+      if (edit is Map) count(edit['old_string'], edit['new_string']);
+    }
+  }
+  return [
+    if (added > 0) '+$added',
+    if (removed > 0) '-$removed',
+  ].join(' ');
+}
+
+/// The lines two texts share in order (longest common subsequence).
+int _commonLines(List<String> before, List<String> after) {
+  var previous = List<int>.filled(after.length + 1, 0);
+  for (var i = before.length - 1; i >= 0; i--) {
+    final current = List<int>.filled(after.length + 1, 0);
+    for (var j = after.length - 1; j >= 0; j--) {
+      current[j] = before[i] == after[j]
+          ? previous[j + 1] + 1
+          : (previous[j] > current[j + 1] ? previous[j] : current[j + 1]);
+    }
+    previous = current;
+  }
+  return previous[0];
 }
 
 String _stepDetail(ToolChatItem item) {

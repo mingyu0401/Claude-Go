@@ -171,7 +171,24 @@ function summariseInput(input) {
   if (input == null) return ''
   try {
     const text = JSON.stringify(input)
-    return text.length > 1200 ? `${text.slice(0, 1200)}…` : text
+    if (text.length <= 2400) return text
+    // Long inputs (file bodies, diffs) are clipped field by field, not cut
+    // mid-JSON: the phone reads the call's description and file name from it.
+    const clip = (value, key) => {
+      if (typeof value === 'string') {
+        // Edit strings keep enough of both sides for the phone's line counts.
+        const limit = key === 'old_string' || key === 'new_string' ? 4000 : key === 'description' || key === 'file_path' || key === 'command' ? 600 : 240
+        return value.length > limit ? `${value.slice(0, limit)}…` : value
+      }
+      if (Array.isArray(value)) return value.slice(0, 20).map(item => clip(item, key))
+      if (value && typeof value === 'object') {
+        const out = {}
+        for (const [k, v] of Object.entries(value)) out[k] = clip(v, k)
+        return out
+      }
+      return value
+    }
+    return JSON.stringify(clip(input, ''))
   } catch {
     return ''
   }
