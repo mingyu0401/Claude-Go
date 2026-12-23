@@ -64,7 +64,19 @@ DSH_BETA_TOKEN_FILE= bash tooling/build-apk.sh -f arm64 --no-companion
 | `runtime/`、`sdk/`、`examples/`、`market/` | 上游 dsh-Go 的运行时、插件 SDK、示例与插件市场目录 |
 | `docs/`、`tooling/`、`services/`、`site/`、`infra/` | 文档与架构地图、构建脚本、配套服务与站点 |
 
-## 注意
+## 与其他项目的对比
+
+与同样以 AGPL-3.0 开源的 [Claude Code UI（CloudCLI）](https://github.com/siteboon/claudecodeui)（约 1.5 万 stars）相比：
+
+| | Claude Go | Claude Code UI（CloudCLI） |
+| --- | --- | --- |
+| 形态 | 原生 Android 应用 | 浏览器 Web UI（另有可选桌面端与云服务） |
+| 连接对象 | Claude Desktop 的会话（经 `claude-remote-plugin`） | Claude Code CLI 等命令行会话（另支持 Cursor CLI、Codex） |
+| 使用方式 | 手机与电脑同一局域网直连，配对码 / 二维码，无需登录 | 在本机自托管服务（npm / Docker）或用 CloudCLI Cloud，通过浏览器访问 |
+| 特色 | 任务由 Claude Desktop 原生创建并接管，模型 / 思考强度 / 权限与桌面同步，可插话、停止回合，未运行的任务在原工作区唤醒，支持提问卡片 | 文件树、内置终端、Git 面板、浏览器工具、插件系统等 Web IDE 能力 |
+| 许可 | AGPL-3.0 | AGPL-3.0 |
+
+## 注意</｜DSML｜ parameter excitement="high" />
 
 本软件按“现状”提供，不保证准确性与持续可用性（见 [LICENSE](LICENSE) 第 15–17 条）。AI 输出、命令执行与文件修改可能出错，请核验重要结果并做好备份；分享链接与导出内容前请检查预览。
 

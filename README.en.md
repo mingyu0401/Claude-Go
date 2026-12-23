@@ -64,6 +64,18 @@ The output is `app/build/app/outputs/flutter-apk/app-arm64-release.apk`. Without
 | `runtime/`, `sdk/`, `examples/`, `market/` | Upstream dsh-Go runtime, plugin SDK, examples and plugin market catalog |
 | `docs/`, `tooling/`, `services/`, `site/`, `infra/` | Docs and architecture map, build scripts, supporting services and site |
 
+## How it compares
+
+Compared with the also AGPL-3.0 open-source [Claude Code UI (CloudCLI)](https://github.com/siteboon/claudecodeui) (~15k stars):
+
+| | Claude Go | Claude Code UI (CloudCLI) |
+| --- | --- | --- |
+| Form | Native Android app | Browser web UI (plus an optional desktop app and cloud service) |
+| Works with | Sessions in Claude Desktop (via `claude-remote-plugin`) | Claude Code CLI sessions (also Cursor CLI and Codex) |
+| Connection | Direct LAN link between phone and computer, pairing code / QR, no sign-in | Self-hosted service on your computer (npm / Docker) or CloudCLI Cloud, opened in a browser |
+| Highlights | Tasks created natively in Claude Desktop, model / effort / permissions synced with the desktop, steering, stopping a turn, waking a task in its workspace, question cards | Web IDE: file tree, built-in terminal, Git panel, browser tools, plugin system |
+| License | AGPL-3.0 | AGPL-3.0 |
+
 ## Notes
 
 This software is provided “as is”, without warranty of accuracy or availability (see sections 15–17 of [LICENSE](LICENSE)). AI output, command execution and file edits can be wrong; verify important results and keep backups, and review previews before sharing links or exported content.
