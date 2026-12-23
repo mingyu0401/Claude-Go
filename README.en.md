@@ -4,6 +4,10 @@
 
 # Claude Go
 
+> **This project is discontinued.** Reason: Claude Code CLI is already perfect. We recommend [Claude Code UI (CloudCLI)](https://github.com/siteboon/claudecodeui).
+>
+> ![CloudCLI](docs/assets/cloudcli.jpg)
+
 Claude Go is an Android client for remotely working with **Claude Desktop** on your local network. It is a fork of [dsh-Go](https://github.com/ccch1mneyyy/dsh-go).
 
 After installing [`claude-remote-plugin`](claude-remote-plugin/README.md) in Claude Desktop on your computer, your phone can:

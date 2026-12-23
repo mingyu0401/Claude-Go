@@ -4,6 +4,10 @@
 
 # Claude Go
 
+> **本项目已停止更新。** 原因：Claude Code CLI 已经做得太完美了。推荐使用 [Claude Code UI（CloudCLI）](https://github.com/siteboon/claudecodeui)。
+>
+> ![CloudCLI](docs/assets/cloudcli.jpg)
+
 Claude Go 是 **Claude Desktop** 的 Android 局域网远程客户端，fork 自 [dsh-Go](https://github.com/ccch1mneyyy/dsh-go)。
 
 在电脑的 Claude Desktop 里安装 [`claude-remote-plugin`](claude-remote-plugin/README.md) 后，手机可以：
